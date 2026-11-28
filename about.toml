@@ -21,3 +21,5 @@ targets = [
 # dev-dependencies は binary に入らない
 ignore-dev-dependencies = true
 ignore-build-dependencies = false
+# clearlydefined.io からの取得は cargo-about 0.8.0 で削除済み（PR#287）。`no-clearly-defined` は
+# もう効かないので書かない。外へ出ないように release.yml は `--frozen` で動かす

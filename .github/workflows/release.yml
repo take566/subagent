@@ -1,7 +1,7 @@
 name: Release
 
-# v<major>.<minor>.<patch> の tag を push すると、3 target の binary を作って確かめてから
-# GitHub Release に載せる。PR と手動実行（workflow_dispatch）は build と検査だけで、release は作らない。
+# v<major>.<minor>.<patch> の tag を push すると、3 target の binary を作って確かめ、載せるものを揃えてから
+# GitHub Release に載せる。PR と手動実行（workflow_dispatch）は揃えるところ（assemble）までで、release は作らない。
 # 手順と rollback は README の「Release binaries」。
 on:
   push:
@@ -16,6 +16,11 @@ on:
       - deny.toml
       - about.toml
       - about.hbs
+      - CHANGELOG.md
+      - build.rs
+      - .cargo/**
+      - rust-toolchain
+      - rust-toolchain.toml
   workflow_dispatch:
 
 permissions:
@@ -62,6 +67,12 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # release notes にする CHANGELOG の節（PR でも確かめる。assemble でも同じ抜き出しをする）
+          awk -v v="$version" 'index($0, "## [" v "]") == 1 { f = 1; next } f && /^## \[/ { exit } f' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md に ## [$version] の節が無いか空"
+            exit 1
+          fi
           if [ "$EVENT_NAME" != push ] || [ "$REF_TYPE" != tag ]; then
             exit 0
           fi
@@ -78,12 +89,6 @@ jobs:
             echo "::error::tag の commit が master に無い"
             exit 1
           fi
-          # release notes にする CHANGELOG の節（publish でも同じ抜き出しをする）
-          awk -v v="$version" 'index($0, "## [" v "]") == 1 { f = 1; next } f && /^## \[/ { exit } f' CHANGELOG.md > notes.md
-          if ! grep -q '[^[:space:]]' notes.md; then
-            echo "::error::CHANGELOG.md に ## [$version] の節が無いか空"
-            exit 1
-          fi
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -94,7 +99,8 @@ jobs:
       - run: cargo deny --locked check
       # release に添付する第三者ライセンスの一覧（設定は about.toml / about.hbs）
       - run: cargo fetch --locked
-      - run: cargo about generate --locked --fail -o THIRD-PARTY-LICENSES.html about.hbs
+      # --frozen（= --locked --offline）: 取得済みの crate だけから作り、git の取得などで外へ出ない
+      - run: cargo about generate --frozen --fail -o THIRD-PARTY-LICENSES.html about.hbs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: third-party-licenses
@@ -113,7 +119,8 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          # glibc 2.35。WSL の Ubuntu 22.04 / 24.04 でも動く
+          # glibc 2.35（binary が要るのは GLIBC_2.34 まで）。WSL の Ubuntu 22.04 / 24.04 でも動く。
+          # この image が廃止されたら 24.04 ではなく glibc 2.35 以下の container で build する（README）
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             key: linux
@@ -142,7 +149,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # binary に build 機のパス（workspace と cargo の registry）を残さない
+          # Rust のコードのパス（workspace と cargo の registry）だけを置き換える。cc で build する C の
+          # コード（aws-lc-sys の __FILE__ など）には runner の registry のパスが残る（公開 runner のパスで秘密ではない）
           if [ "$RUNNER_OS" = Windows ]; then
             cargo_home="${CARGO_HOME:-$USERPROFILE\\.cargo}"
           else
@@ -249,21 +257,13 @@ jobs:
           SUBAGENT_RELEASE_EXPECT_VERSION: ${{ needs.check.outputs.version }}
         run: cargo test --locked --test release_smoke
 
-  # 3 target の build と verify が全部通ってから release を作る（途中までの release は公開しない）
-  publish:
-    name: publish
+  # release に載せるものを揃える（書き込み権限なし）。PR と手動実行でも毎回動かし、tag の前に壊れていないか分かるようにする
+  assemble:
+    name: assemble
     needs: [check, build, verify]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write # release を作って asset を載せる
-      id-token: write # attestation の署名（Sigstore）に OIDC token を使う
-      attestations: write # build provenance の attestation を保存する
+    timeout-minutes: 15
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
       VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -273,11 +273,11 @@ jobs:
         with:
           pattern: bin-*
           merge-multiple: true
-          path: dist
+          path: release-dist/assets
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licenses
-          path: dist
+          path: release-dist/assets
       - name: build の hash と比べて SHA256SUMS を作る
         shell: bash
         env:
@@ -292,51 +292,112 @@ jobs:
             echo "::error::build の hash が 12 個ない"
             exit 1
           fi
+          cd release-dist/assets
           # 受け取った binary が build で作ったものと同じで、余計なファイルが無いこと
-          (cd dist && sha256sum -c --strict ../expected.txt)
-          diff <(find dist -maxdepth 1 -type f -name 'hermes-subagent-*' -printf '%f\n' | sort) <(awk '{ print $2 }' expected.txt | sort)
-          (cd dist && sha256sum -- hermes-subagent-* THIRD-PARTY-LICENSES.html) > SHA256SUMS
-          mv SHA256SUMS dist/
-          cat dist/SHA256SUMS
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/hermes-subagent-*
+          sha256sum -c --strict ../../expected.txt
+          diff <(find . -maxdepth 1 -type f -printf '%f\n' | sort) <({ awk '{ print $2 }' ../../expected.txt; echo THIRD-PARTY-LICENSES.html; } | sort)
+          sha256sum -- hermes-subagent-* THIRD-PARTY-LICENSES.html > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
       - name: release notes
         shell: bash
         run: |
           set -euo pipefail
-          awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 { f = 1; next } f && /^## \[/ { exit } f' CHANGELOG.md > notes.md
-          if ! grep -q '[^[:space:]]' notes.md; then
+          awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 { f = 1; next } f && /^## \[/ { exit } f' CHANGELOG.md > release-dist/notes.md
+          if ! grep -q '[^[:space:]]' release-dist/notes.md; then
             echo "::error::CHANGELOG.md に ## [$VERSION] の節が無いか空"
             exit 1
           fi
-      - name: draft を作って載せる
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: release-dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # 3 target の build と verify が全部通ってから release を作る（途中までの release は公開しない）
+  publish:
+    name: publish
+    needs: [check, build, verify, assemble]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # release を作って asset を載せる
+      id-token: write # attestation の署名（Sigstore）に OIDC token を使う
+      attestations: write # build provenance の attestation を保存する
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: release-dist
+      - name: build の hash と比べる
         shell: bash
+        env:
+          SUMS_LINUX: ${{ needs.build.outputs.sums_linux }}
+          SUMS_MACOS: ${{ needs.build.outputs.sums_macos }}
+          SUMS_WINDOWS: ${{ needs.build.outputs.sums_windows }}
         run: |
           set -euo pipefail
+          printf '%s\n' "$SUMS_LINUX" "$SUMS_MACOS" "$SUMS_WINDOWS" | sed '/^$/d' > expected.txt
+          (cd release-dist/assets && sha256sum -c --strict ../../expected.txt && sha256sum -c --strict SHA256SUMS)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-dist/assets/hermes-subagent-*
+      - name: draft を作って載せる
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # tag が今 build した commit を指していること（lightweight tag の ref は commit、
+          # annotated tag は tag object を commit まで辿る）
+          obj=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          while [ "${obj%% *}" = tag ]; do
+            obj=$(gh api "repos/$GH_REPO/git/tags/${obj#* }" --jq '.object.type + " " + .object.sha')
+          done
+          if [ "$obj" != "commit $GITHUB_SHA" ]; then
+            echo "::error::$TAG が $GITHUB_SHA を指していない"
+            exit 1
+          fi
+          notes=release-dist/notes.md
           if gh release view "$TAG" --json isDraft --jq .isDraft > state.txt 2> view-err.txt; then
             # 再実行: draft なら上書きして続ける。公開済みなら触らない
             if [ "$(cat state.txt)" != true ]; then
               echo "::error::$TAG の release は公開済み"
               exit 1
             fi
-            gh release edit "$TAG" --title "$TAG" --notes-file notes.md
-            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$TAG" --notes-file "$notes"
+            gh release upload "$TAG" release-dist/assets/* --clobber
           elif grep -q 'release not found' view-err.txt; then
-            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md
-            gh release upload "$TAG" dist/*
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file "$notes"
+            gh release upload "$TAG" release-dist/assets/*
           else
             cat view-err.txt
             exit 1
           fi
       - name: 載せた asset を落として確かめてから公開する
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir back
           gh release download "$TAG" --dir back
           files() { find "$1" -maxdepth 1 -type f -printf '%f\n' | sort; }
           # 前の実行で載せた余計な asset が残っていないこと
-          diff <(files back) <(files dist)
-          (cd back && sha256sum -c --strict ../dist/SHA256SUMS)
+          diff <(files back) <(files release-dist/assets)
+          (cd back && sha256sum -c --strict ../release-dist/assets/SHA256SUMS)
+          # 公開の直前にも、tag が付け替えられていないことを確かめる
+          obj=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          while [ "${obj%% *}" = tag ]; do
+            obj=$(gh api "repos/$GH_REPO/git/tags/${obj#* }" --jq '.object.type + " " + .object.sha')
+          done
+          if [ "$obj" != "commit $GITHUB_SHA" ]; then
+            echo "::error::$TAG が $GITHUB_SHA を指していない"
+            exit 1
+          fi
           gh release edit "$TAG" --draft=false

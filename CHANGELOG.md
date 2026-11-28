@@ -14,9 +14,9 @@ Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release 
 - initialize の `serverInfo.version` は Cargo の package.version（以前は `1.0.0` 固定）
 
 ### Phase 4（release binary）
-- `.github/workflows/release.yml`: `v<major>.<minor>.<patch>` の tag で Linux x86_64（glibc）/ macOS arm64 / Windows x86_64 の binary を作り、別 job で smoke test してから GitHub Release に `hermes-subagent-<agent>-<target>[.exe]`（12 個）と `SHA256SUMS`、`THIRD-PARTY-LICENSES.html` を載せる。build provenance の attestation 付き。PR と `workflow_dispatch` では build と検査だけ
+- `.github/workflows/release.yml`: `v<major>.<minor>.<patch>` の tag で Linux x86_64（glibc）/ macOS arm64 / Windows x86_64 の binary を作り、別 job で smoke test してから GitHub Release に `hermes-subagent-<agent>-<target>[.exe]`（12 個）と `SHA256SUMS`、`THIRD-PARTY-LICENSES.html` を載せる。build provenance の attestation 付き。PR と `workflow_dispatch` では build・検査と、載せるものを揃える（`assemble`）ところまで。公開の前に tag が build した commit を指していることを確かめる
 - `[profile.release]`: `lto = "thin"`、`codegen-units = 1`、`strip = true`。Windows は CRT を静的リンクする（VC++ 再頒布パッケージが要らない）
-- `tests/release_smoke.rs`: bin（または `SUBAGENT_RELEASE_BIN_DIR` の release asset）を起動し、serverInfo、hermes の tools/list、ダミーの鍵で外へ通信しないこと、feature 無しの `replay` で exit 2、`--version`、不明な引数で exit 2、stdin を閉じると終わることを確かめる
+- `tests/release_smoke.rs`: bin（または `SUBAGENT_RELEASE_BIN_DIR` の release asset）を起動し、serverInfo、hermes の tools/list、ダミーの鍵で起動しても外へ通信しないこと、typed tool の呼び出しが proxy の env に従って Claude API への `CONNECT` を test の proxy に送ること（proxy は 403 を返して中継しない）、feature 無しの `replay` で exit 2（読める fixture を渡しても feature が無いという理由で拒む）、`--version`、不明な引数で exit 2、stdin を閉じると終わることを確かめる
 - `LICENSE`（MIT）を追加した。cargo-about の設定（`about.toml` / `about.hbs`）
 - cargo-deny の対象に `aarch64-apple-darwin` を足した
 
@@ -33,9 +33,6 @@ Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release 
 ### Phase 3c（review の typed tool）
 - `review` の typed tool は Claude が structured output でレビューする。入力は `code` か workspace 内の `path` のどちらか一方（上限 12 万文字、予算 15 万 token、`max_tokens` 32000）。issue の `type` は error / warning / info
 - コードと lint の出力は nonce 付きの untrusted ブロックで渡す。lint の起動失敗は `lint_error` で返す
-
-### Phase 1（LLM の土台）
-- `llm` モジュール: Claude Messages API の型、`LlmClient` trait と偽 client、`AnthropicClient`（retry、token の上限、`SUBAGENT_MAX_TOKENS_PER_DAY` の 1 日上限）、tool 実行の往復を回す `ConversationRunner`（部分結果を返す）
 
 ### Phase 3b（document の typed tool）
 - `document` の typed tool は LLM（Claude）が文書を書く（`mode: "llm"`、既定）。`mode: "verbatim"` は LLM 無しで従来どおり保存する。出力は workspace の `docs/generated-<timestamp>-<8 桁の hex>.<ext>`（並行呼び出しでも上書きしない）。結果は `{path, format, mode, title, bytes, tokens_used, stop_reason}`。`content` は llm で 60000 文字まで
@@ -59,7 +56,16 @@ Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release 
 - test: TS 版の golden を `tests/golden/ts/` に移し、`full` で比べる。Rust 版の golden（`tests/golden/rust/`、`GOLDEN_BLESS=1`）を追加。golden の子プロセスは API 鍵と `SUBAGENT_*` / `ANTHROPIC_*` を外し、proxy を `127.0.0.1:9` に向ける
 - 依存: `tokio-util`（`CancellationToken`。rmcp が既に使っている版）、dev の tokio に `test-util`（paused time）
 
-### 追加
+### 挙動の変更（MCP の使い勝手）
+- Research エージェントの `execute`（`SUBAGENT_MCP_MODE=full` / Orchestrator の経路）は `query` が無い・空（空白だけを含む）・文字列でないとき ``Invalid parameter: `query` (non-empty string) is required`` で失敗する（検索は呼ばない）。以前は TS 版どおり「「undefined」に関する調査結果」（数値なら「「42」…」）で completed になっていた。Orchestrator 経由では、このタスクの失敗が実行全体のエラーになる。直接呼ぶ `web_search` ツールは変えていない
+- `execute`（`full`）の inputSchema に `required: ["action"]` と、`action` / `task_id` の `minLength: 1` を書いた（検証の内容は変えていない）
+
+### ドキュメント
+- `mcp-config.example.json` の codegen / review / document に `env.SUBAGENT_ROOTS` を入れた。以前の例のままではファイルを扱うツールがすべてエラーになった
+
+### Phase 2（sandbox）
+
+#### 追加
 - `sandbox` モジュール（`Workspace` / `run_command` / `Sandbox`）。ファイル操作を `SUBAGENT_ROOTS` の中に閉じ込め、コマンドを allowlist の program だけに絞る
   - `Workspace::resolve` は絶対パス・`..`・`C:`・`\\?\` / UNC・`:`（代替データストリーム）・Windows の予約名（拡張子付きも）・末尾のドット / 空白を拒否し、最寄りの既存祖先を canonicalize して root の中か確かめる。open 後に handle の実パス（Windows `GetFinalPathNameByHandleW`、Linux `/proc/self/fd`、macOS `F_GETPATH`）も確かめる
   - text editor 向けの操作 `view`（行番号付き）/ `create` / `str_replace`（ちょうど 1 回だけ一致したときに置換）/ `insert`、作成・変更したファイルの追跡（`changes()`）、サイズ（`SUBAGENT_MAX_FILE_BYTES`、既定 1 MiB）と件数（`SUBAGENT_MAX_FILES`、既定 200）の上限
@@ -67,8 +73,7 @@ Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release 
 - `Error::Sandbox`（`name()` は `SandboxError`）
 - `CodeGenAgent::with_sandbox` / `default_tools_in`、`ReviewAgent::with_sandbox` / `default_tools_in`
 - Review の `source_path` パラメータ（workspace 内の相対パスのファイルを読む）
-
-### 挙動の変更（sandbox）
+#### 挙動の変更（sandbox）
 - `file_create` / `str_replace` / `view` は `SUBAGENT_ROOTS`（または `with_options` の `base_dir`）の中の相対パスだけを扱う。roots が無ければエラー（`SUBAGENT_ROOTS is not set ...`）を返し、カレントディレクトリには書かない。絶対パスや `..` はエラー。ツール名と引数の定義は変えていない
 - `file_create` の結果の `path` は「設定どおりの root + 相対パス」
 - `bash_tool`（CodeGen）と Review の lint（`bash_tool` / `lint_command`）は shell を通さなくなった（`cmd /d /s /c` / `/bin/sh -c` を廃止）。`SUBAGENT_CODEGEN_ALLOWED_COMMANDS` が無ければエラー。引用符の外の shell の構文（`|` `&&` `;` `>` `$(...)` など）はエラー。`cwd` は workspace 内の相対パス。時間切れなら `timed_out: true`、出力を切ったら `truncated: true` が付く。program を起動できなければツールのエラーになる（以前は `success: false`）
@@ -77,8 +82,7 @@ Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release 
 - `FileCreateTool::new` / `StrReplaceTool::new` は `Arc<Sandbox>` を取る。`ViewTool` / `BashTool` / `LintTool` は `Default` をやめて `new(Arc<Sandbox>)` になった。`tools::run_shell` / `ShellOutput` / `resolve_path` は削除した
 - `CodeGenAgent::new()` / `DocumentAgent::new()` / `create_default_orchestrator()` は `SUBAGENT_ROOTS` を workspace にする（未設定ならファイルを作るタスクは失敗する）。`with_options(.., Some(dir))` は `dir` を root にする（無ければ作る）
 - テスト: golden の MCP サーバーは作業ディレクトリを `SUBAGENT_ROOTS` にして起動する（golden の記録は変えていない）
-
-### sandbox の追加修正（PR #77 の review）
+#### sandbox の追加修正（PR #77 の review）
 - 通常ファイル以外（FIFO など）は開かずに拒否する。以前は Linux で FIFO を open すると lock を握ったまま止まった。最後の component は link を辿らずに開く（Unix `O_NOFOLLOW | O_NONBLOCK`、Windows `FILE_FLAG_OPEN_REPARSE_POINT`）
 - `SUBAGENT_MAX_FILES` はタスクごとの上限になった（`Workspace::begin_task`。エージェントの `run_task` と MCP の direct tool の呼び出しごとに数え直す）。以前は process 全体で数えたので、長く動く MCP server は 200 件で書けなくなった。`changes()` も今のタスクの分だけを返す。`Tool` trait に既定で何もしない `begin_task` を追加した
 - 無いディレクトリは 1 段ずつ作り、作るたびに root の中か確かめる（`create_dir_all` をやめた）
@@ -91,12 +95,8 @@ Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release 
 - CI に `macos-latest` を追加した（macOS の `F_GETPATH` の実装をコンパイルする）
 - 既知の限界（README に記載）: 競合時に root の外に空のファイル / ディレクトリができうる（中身は書かない）、`changes()` は別名（8.3・大文字小文字）を別々に載せる、コマンドはファイル操作と直列化しない、timeout で kill するのは直接の子だけ
 
-### 挙動の変更（MCP の使い勝手）
-- Research エージェントの `execute`（`SUBAGENT_MCP_MODE=full` / Orchestrator の経路）は `query` が無い・空（空白だけを含む）・文字列でないとき ``Invalid parameter: `query` (non-empty string) is required`` で失敗する（検索は呼ばない）。以前は TS 版どおり「「undefined」に関する調査結果」（数値なら「「42」…」）で completed になっていた。Orchestrator 経由では、このタスクの失敗が実行全体のエラーになる。直接呼ぶ `web_search` ツールは変えていない
-- `execute`（`full`）の inputSchema に `required: ["action"]` と、`action` / `task_id` の `minLength: 1` を書いた（検証の内容は変えていない）
-
-### ドキュメント
-- `mcp-config.example.json` の codegen / review / document に `env.SUBAGENT_ROOTS` を入れた。以前の例のままではファイルを扱うツールがすべてエラーになった
+### Phase 1（LLM の土台）
+- `llm` モジュール: Claude Messages API の型、`LlmClient` trait と偽 client、`AnthropicClient`（retry、token の上限、`SUBAGENT_MAX_TOKENS_PER_DAY` の 1 日上限）、tool 実行の往復を回す `ConversationRunner`（部分結果を返す）
 
 ## [1.1.0] - 2026-11-28
 

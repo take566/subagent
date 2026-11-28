@@ -8,8 +8,10 @@
 //!   `CARGO_PKG_VERSION`。
 //!
 //! 子プロセスには API 鍵・`SUBAGENT_*` / `ANTHROPIC_*` などの env を渡さない（鍵が要る確認だけ
-//! ダミーの鍵を渡す）。proxy は test が bind した 127.0.0.1 の port に向け、接続が来なかったことを
-//! 確かめる（外へは通信しない）。読み出しはすべて timeout 付き。
+//! ダミーの鍵を渡す）。proxy は test が bind した 127.0.0.1 の port に向ける。
+//! 起動・initialize・tools/list では proxy に接続が来ないことを、typed tool の呼び出しでは
+//! Claude API への接続が proxy に `CONNECT` で来る（HTTP client が proxy の env に従う）ことを
+//! 確かめる。proxy は 403 を返して何も中継しないので、外へは通信しない。読み出しはすべて timeout 付き。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -155,6 +157,75 @@ impl Trap {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Ok((_, peer)) => panic!("{who}: connected to the proxy trap from {peer}"),
             Err(e) => panic!("{who}: accept on the proxy trap failed: {e}"),
+        }
+    }
+}
+
+/// proxy として接続を受け、request の最初の行（`CONNECT host:port HTTP/1.1` など）を記録して
+/// 403 を返す listener。外へは何も中継しない
+struct ConnectTrap {
+    uri: String,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConnectTrap {
+    fn new() -> ConnectTrap {
+        use std::sync::atomic::Ordering;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (l, st) = (lines.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut head = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 8192 {
+                            match conn.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => head.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&head);
+                        l.lock()
+                            .unwrap()
+                            .push(text.lines().next().unwrap_or_default().to_string());
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        ConnectTrap {
+            uri,
+            lines,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ConnectTrap {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
@@ -342,6 +413,55 @@ fn initialize_and_hermes_tools_list_with_a_dummy_key_and_no_network() {
     }
 }
 
+/// typed tool の最小の引数
+fn typed_args(agent: &str) -> Value {
+    match agent {
+        "research" => json!({ "query": "rust" }),
+        "codegen" => json!({ "task": "add two numbers" }),
+        "review" => json!({ "code": "fn main() {}" }),
+        "document" => json!({ "content": "# T" }),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn typed_call_with_a_dummy_key_goes_only_to_the_proxy_trap() {
+    for bin in bins() {
+        let dir = tempfile::tempdir().unwrap();
+        let trap = ConnectTrap::new();
+        let mut s = Session::spawn(
+            &bin,
+            dir.path(),
+            &trap.uri,
+            &[
+                ("SUBAGENT_ANTHROPIC_API_KEY", DUMMY_KEY),
+                // 応答を TIMEOUT より前に返させる
+                ("SUBAGENT_DEADLINE_SECS", "20"),
+            ],
+        );
+        s.initialize();
+        let r = s.request(
+            "tools/call",
+            json!({ "name": bin.agent, "arguments": typed_args(bin.agent) }),
+        );
+        assert_eq!(r["isError"], true, "{}: tools/call: {r}", bin.agent);
+        // HTTP client は proxy の env に従い、Claude API への接続を trap に CONNECT で頼んだ
+        // （trap は 403 を返すので、外へは届かない）
+        let lines = trap.lines();
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| l.starts_with("CONNECT ")),
+            "{}: proxy trap saw {lines:?}",
+            bin.agent
+        );
+        assert!(
+            lines.iter().any(|l| l.contains(":443 ")),
+            "{}: proxy trap saw {lines:?}",
+            bin.agent
+        );
+        drop(s);
+    }
+}
+
 #[test]
 fn closing_stdin_before_initialize_exits() {
     for bin in bins() {
@@ -354,6 +474,10 @@ fn closing_stdin_before_initialize_exits() {
     }
 }
 
+/// feature `replay` 無しの build が `SUBAGENT_LLM_BACKEND=replay` を拒むときの文面（src/llm/settings.rs）
+const REPLAY_REJECTED: &str =
+    "SUBAGENT_LLM_BACKEND=replay is only available in a build with the `replay` feature";
+
 #[test]
 fn replay_backend_is_rejected_without_the_replay_feature() {
     // この build の bin は test と同じ feature で作られる。release asset は feature 無しで作る
@@ -363,18 +487,39 @@ fn replay_backend_is_rejected_without_the_replay_feature() {
     }
     for bin in bins() {
         let dir = tempfile::tempdir().unwrap();
+        // replay 付きの build なら読めて起動できる fixture（応答 0 件）を渡す。
+        // 拒否の理由が「fixture が無い」ではなく「feature が無い」であることを stderr で確かめる
+        let fixture = dir.path().join("replay.json");
+        std::fs::write(&fixture, "[]").unwrap();
         let trap = Trap::new();
         let mut child = command(&bin, dir.path(), &trap.uri)
             .env("SUBAGENT_LLM_BACKEND", "replay")
-            .stdin(Stdio::piped())
+            .env("SUBAGENT_LLM_REPLAY_FILE", &fixture)
+            // stdin は最初から EOF（replay 付きの build は起動してすぐ終わり、exit 2 にはならない）
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn");
-        let stdin = child.stdin.take();
+        let mut err = child.stderr.take().unwrap();
+        let err_t = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            s
+        });
         let status = wait_exit(&mut child, bin.agent);
-        drop(stdin);
-        assert_eq!(status.code(), Some(2), "{}: replay backend", bin.agent);
+        let err = err_t.join().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(2),
+            "{}: replay backend: stderr {err:?}",
+            bin.agent
+        );
+        assert!(
+            err.contains(REPLAY_REJECTED),
+            "{}: replay backend: stderr {err:?}",
+            bin.agent
+        );
         trap.assert_untouched(bin.agent);
     }
 }

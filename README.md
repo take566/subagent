@@ -131,11 +131,14 @@ cargo run --example basic_usage
 
 | target | 動く環境 |
 | --- | --- |
-| `x86_64-unknown-linux-gnu` | Linux x86_64（glibc 2.35 以降。ubuntu-22.04 で build。WSL の Ubuntu 22.04 / 24.04 を含む） |
+| `x86_64-unknown-linux-gnu` | Linux x86_64（glibc 2.34 以降。ubuntu-22.04 で build。WSL の Ubuntu 22.04 / 24.04 を含む） |
 | `aarch64-apple-darwin` | macOS 13 以降の Apple Silicon |
 | `x86_64-pc-windows-msvc` | Windows 10 / 11 x86_64（CRT は静的リンク。VC++ 再頒布パッケージは要りません） |
 
 asset は archive にせず、binary をそのまま載せます（12 個）。
+
+Linux の build は、binary が要る glibc を古く保つため ubuntu-22.04（glibc 2.35、binary が要るのは `GLIBC_2.34` まで）に固定しています。
+runner の ubuntu-22.04 が廃止されたら、ubuntu-24.04（glibc 2.39）には上げず、glibc 2.35 以下の container の中で build してください（24.04 で作ると 22.04 の機械で動かなくなります）。
 
 - `hermes-subagent-<agent>-<target>[.exe]`: `<agent>` は `research` / `codegen` / `review` / `document`（Cargo の bin `<agent>-server` と同じもの。`--version` は `<agent>-server <version>` を出します）
 - `SHA256SUMS`: 上の binary と `THIRD-PARTY-LICENSES.html` の SHA-256
@@ -184,9 +187,9 @@ Linux / macOS では `chmod +x <file>` が要ります。
 
 ### release の手順と rollback
 
-1. `Cargo.toml` / `Cargo.lock` の version と `CHANGELOG.md` の `## [<version>] - <日付>` を PR で更新して master に merge する（release notes はこの節。無いか空なら release は失敗する）
+1. `Cargo.toml` / `Cargo.lock` の version と `CHANGELOG.md` の `## [<version>] - <日付>` を PR で更新して master に merge する（release notes はこの節。無いか空なら PR の release.yml も失敗する）。tag を付ける前に、CHANGELOG の日付を tag を付ける日に直す
 2. master の commit に `v<version>` の tag を付けて push する（tag と Cargo の version が違う、master に無い commit、`-rc` などの prerelease の tag は失敗する）
-3. workflow は draft の release に asset を載せ、落とし直して hash を確かめてから公開する。途中で失敗したら再実行すれば draft を上書きして続ける（公開済みの release には触らない）
+3. workflow は tag が build した commit を指していることを確かめ、draft の release に asset を載せ、落とし直して hash を確かめてから公開する。途中で失敗したら再実行すれば draft を上書きして続ける（公開済みの release には触らない）
 
 rollback は release を消さずに、使う側（hermes-agent-config の `config/hermes/subagent.version`）の version と sha256 を前の release に戻します。
 公開した release の asset は差し替えません。直すときは version を上げて新しい release を作ります。
