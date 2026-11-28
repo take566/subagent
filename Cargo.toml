@@ -1,6 +1,6 @@
 [package]
 name = "subagent"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Subagent system for task delegation and parallel processing"
@@ -25,6 +25,13 @@ path = "src/bin/review-server.rs"
 [[bin]]
 name = "document-server"
 path = "src/bin/document-server.rs"
+
+# release binary（.github/workflows/release.yml）。panic は unwind のまま（tokio の task が panic を
+# 受け止めて server を落とさないため）
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [features]
 # 記録済みの応答を返す ReplayLlm（テスト・golden 用。本番 binary では有効にしない）

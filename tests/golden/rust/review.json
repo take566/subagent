@@ -6,7 +6,7 @@
     },
     "serverInfo": {
       "name": "ReviewAgent",
-      "version": "1.0.0"
+      "version": "<CARGO_PKG_VERSION>"
     }
   },
   "tools_list": {
