@@ -2,9 +2,10 @@
 //!
 //! MCP server（[`crate::mcp`]）が request を受けた時に作り、[`crate::Subagent::call_typed`] に渡す。
 //!
-//! - `deadline`: request を受けた時刻 + `SUBAGENT_DEADLINE_SECS`（behavior.timeout が短ければそちら）。
-//!   server 側でも打ち切るが、agent は [`crate::llm::RunnerLimits::deadline`] に渡して
-//!   LLM 呼び出しと tool をその前に止める。
+//! - `deadline`: request を受けた時刻 + `SUBAGENT_DEADLINE_SECS`（behavior.timeout が短ければそちら）
+//!   から、少し（`min(2 秒, 全体の 1/10)`）早めた時刻。server はその後の本来の deadline で打ち切る
+//!   ので、agent は [`crate::llm::RunnerLimits::deadline`] に渡して LLM 呼び出しと tool を止め、
+//!   途中の結果を返せる。
 //! - `progress`: request に `_meta.progressToken` が無ければ何も送らない。
 //! - `cancel`: client の `notifications/cancelled` で cancel される。
 
@@ -122,7 +123,7 @@ impl RunObserver for ProgressSink {
 /// typed tool の 1 回の呼び出しの文脈
 #[derive(Debug, Clone)]
 pub struct CallCtx {
-    /// これを過ぎたら server が打ち切る（agent は runner の deadline に渡す）
+    /// agent が止まる時刻（server が打ち切る時刻より少し早い。agent は runner の deadline に渡す）
     pub deadline: Instant,
     pub progress: ProgressSink,
     /// client が取り消すと cancel される

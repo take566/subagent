@@ -386,7 +386,8 @@ pub trait Subagent: Send + Sync {
     /// typed tool を実行する。`args` は [`Self::typed_tool`] の schema を通ったもの。
     ///
     /// LLM が未設定なら [`crate::llm::LlmError::NotConfigured`] を返す（mock の出力は返さない）。
-    /// `ctx.deadline` / `ctx.cancel` で server が打ち切る（future は drop される）。
+    /// `ctx.deadline` までに止まって結果（途中の結果を含む）を返す。server はその少し後の本来の
+    /// deadline と `ctx.cancel` で打ち切る（future は drop される）。
     async fn call_typed(&self, args: Value, ctx: CallCtx) -> Result<Value> {
         let _ = (args, ctx);
         Err(Error::other(format!(

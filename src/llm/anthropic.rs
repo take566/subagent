@@ -227,18 +227,37 @@ impl AnthropicClient {
         half + Duration::from_micros(rand::rng().random_range(0..=half_micros))
     }
 
-    /// 1 回送る。`timeout` はこの request 全体の timeout
+    /// 1 回送る。送信の枠の待ちも `deadline` に含め、request の timeout は枠を取った後の
+    /// 残り時間（`request_timeout` が上限）にする
     async fn attempt(
         &self,
         headers: &HeaderMap,
         body: &[u8],
         estimate: u64,
-        timeout: Duration,
+        deadline: Option<Instant>,
         attempt: u32,
     ) -> Attempt {
-        let permit = match self.permits.acquire().await {
-            Ok(p) => p,
-            Err(_) => return Attempt::Done(Err(LlmError::Other("client is closed".into()))),
+        let acquired = match deadline {
+            None => Ok(self.permits.acquire().await),
+            Some(d) => tokio::time::timeout_at(d, self.permits.acquire()).await,
+        };
+        let permit = match acquired {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => return Attempt::Done(Err(LlmError::Other("client is closed".into()))),
+            Err(_) => return Attempt::Done(Err(LlmError::DeadlineExceeded)),
+        };
+        // 枠が空いた瞬間に deadline が来た時（timeout_at は先に枠の取得を見る）はここで止める。
+        // 予約より前に確かめる（精算しない予約は drop で見積もり全額を数えるので）。
+        // 残りが僅かでも送るので、その request は timeout して課金ありとして数えうる（以前から）
+        let timeout = match deadline {
+            None => self.config.request_timeout,
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Attempt::Done(Err(LlmError::DeadlineExceeded));
+                }
+                left.min(self.config.request_timeout)
+            }
         };
         // permit を取った後に予約するので、待っていた request も上限を見直す
         let reservation = match self.daily.reserve(estimate) {
@@ -378,18 +397,11 @@ impl AnthropicClient {
         let headers = self.headers()?;
         let mut attempt = 1;
         loop {
-            let timeout = match deadline {
-                None => self.config.request_timeout,
-                Some(d) => {
-                    let left = d.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(LlmError::DeadlineExceeded);
-                    }
-                    left.min(self.config.request_timeout)
-                }
-            };
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(LlmError::DeadlineExceeded);
+            }
             match self
-                .attempt(&headers, &body, estimate, timeout, attempt)
+                .attempt(&headers, &body, estimate, deadline, attempt)
                 .await
             {
                 Attempt::Done(result) => return result,

@@ -395,6 +395,43 @@ async fn retries_connect_errors() {
 }
 
 #[tokio::test]
+async fn deadline_covers_the_wait_for_a_send_slot() {
+    // 以前は残り時間を枠待ちの前に計算したので、枠待ちの分だけ deadline を過ぎて送っていた
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(ok_body(1, 1))
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .mount(&server)
+        .await;
+    let mut cfg = config(&server);
+    cfg.max_concurrency = 1;
+    cfg.request_timeout = Duration::from_secs(60);
+    let c = client(cfg).await;
+    let req = request();
+    let holder = c.create_message(&req);
+    let waiter = async {
+        // holder が先に枠を取るように少し待つ
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        let r = c.create_message_until(&req, Some(deadline)).await;
+        (r, start.elapsed())
+    };
+    let (held, (waited, elapsed)) = tokio::join!(holder, waiter);
+    held.unwrap();
+    let err = waited.unwrap_err();
+    assert!(matches!(err, LlmError::DeadlineExceeded), "{err:?}");
+    // 枠が空く（~1.4s 後）まで待たずに deadline で止まる
+    assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
+    // 送っていないので課金も予約もしない（holder の 1 本だけ）
+    assert_eq!(count(&server).await, 1);
+    assert_eq!(c.daily_used(), 2, "holder の ok_body(1, 1) の分だけ");
+}
+
+#[tokio::test]
 async fn semaphore_limits_concurrency() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

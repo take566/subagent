@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### deadline の修正
+- typed tool（`CallCtx::deadline`）には server の deadline より `min(2 秒, 全体の 1/10)` 早い deadline を渡す。以前は同じ時刻だったので、agent が deadline で止まって途中の結果（codegen の書いたファイルの一覧など）をまとめる前に server の timer が切れ、`Error: Deadline exceeded ...` だけが返ることがあった
+- Claude API の送信の枠（`max_concurrency`）の待ちも deadline に含める。以前は残り時間を枠を待つ前に計算したので、枠の待ちの分だけ deadline を過ぎて request が走った。枠を待つ間に deadline を過ぎたら送らずに `DeadlineExceeded`（予約も課金もしない）
+- `McpEnv::deadline` のコメントを実装に合わせた（不正な値は既定値にならず設定エラー）
+
 ## [2.0.0] - 2026-11-29
 
 Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release binary）をまとめた最初の release。

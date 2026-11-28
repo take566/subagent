@@ -47,6 +47,10 @@ pub const DEFAULT_DEADLINE_SECS: u64 = 540;
 pub const MAX_DEADLINE_SECS: u64 = 86_400;
 /// 開始・終了・取り消しの進捗通知を送るのを待つ上限（stdout が詰まっても呼び出しを止めない）
 const PROGRESS_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// agent に渡す deadline を server の deadline より早める幅の上限。agent が deadline で止まった後、
+/// 途中の結果（codegen の `Incomplete` など）をまとめて返す間を残す。実際の幅は
+/// `min(AGENT_DEADLINE_GRACE, deadline までの時間 / 10)`
+const AGENT_DEADLINE_GRACE: Duration = Duration::from_secs(2);
 
 /// MCP の env の設定エラー（bin は起動しない）
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -89,7 +93,7 @@ pub struct McpEnv {
     pub max_concurrent: Option<usize>,
     /// `SUBAGENT_MCP_MODE`
     pub mode: McpMode,
-    /// `SUBAGENT_DEADLINE_SECS`（正の整数のときだけ。それ以外は既定の 540 秒）
+    /// `SUBAGENT_DEADLINE_SECS`（1〜86400 の整数の秒。未設定なら 540 秒。それ以外は [`McpEnv::from_lookup`] がエラー）
     pub deadline: Duration,
 }
 
@@ -191,6 +195,12 @@ fn validate_execute_args(args: &JsonMap) -> Result<(), &'static str> {
 
 fn error_result(text: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!("Error: {}", text.into()))])
+}
+
+/// server の deadline より少し早い、agent に渡す deadline
+fn agent_deadline(received: Instant, deadline: Instant) -> Instant {
+    let grace = AGENT_DEADLINE_GRACE.min(deadline.saturating_duration_since(received) / 10);
+    deadline.checked_sub(grace).unwrap_or(deadline)
 }
 
 /// 途中で止まった typed tool: isError で、1 つ目の text は要約、途中の結果は structuredContent
@@ -341,7 +351,7 @@ impl McpServer {
         )
         .await;
         let ctx = CallCtx {
-            deadline,
+            deadline: agent_deadline(received, deadline),
             progress: progress.clone(),
             cancel: cancel.clone(),
         };
@@ -660,7 +670,8 @@ mod tests {
                 "properties": {
                     "q": { "type": "string" },
                     "sleep_secs": { "type": "integer" },
-                    "late_progress": { "type": "boolean" }
+                    "late_progress": { "type": "boolean" },
+                    "partial_at_deadline": { "type": "boolean" }
                 },
                 "required": ["q"],
                 "additionalProperties": false
@@ -683,6 +694,15 @@ mod tests {
             }
             if let Some(s) = args["sleep_secs"].as_u64() {
                 tokio::time::sleep(Duration::from_secs(s)).await;
+            }
+            if args["partial_at_deadline"] == true {
+                // codegen と同じく deadline で止まり、片付け（途中の結果をまとめる）に少しかかる
+                tokio::time::sleep_until(ctx.deadline).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                return Err(crate::Error::Incomplete {
+                    message: "stopped at the deadline".into(),
+                    partial: Box::new(json!({ "files": ["a.rs"], "partial": true })),
+                });
             }
             Ok(json!({ "q": args["q"] }))
         }
@@ -852,6 +872,38 @@ mod tests {
         // 間に合う呼び出しはそのまま
         let r = call_fake(&server, json!({ "q": "x", "sleep_secs": 4 })).await;
         assert!(r.get("isError").is_none_or(|v| v == false), "{r}");
+    }
+
+    #[test]
+    fn agent_deadline_grace_is_a_tenth_capped_at_two_seconds() {
+        let t0 = Instant::now();
+        let grace = |total: Duration| (t0 + total) - agent_deadline(t0, t0 + total);
+        assert_eq!(grace(Duration::from_secs(540)), Duration::from_secs(2));
+        assert_eq!(grace(Duration::from_secs(5)), Duration::from_millis(500));
+        assert_eq!(
+            grace(Duration::from_millis(1000)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(grace(Duration::ZERO), Duration::ZERO);
+        // 飽和した遠い未来の deadline でも上限の 2 秒
+        let far = Duration::from_secs(MAX_DEADLINE_SECS * 365 * 30);
+        assert_eq!(grace(far), Duration::from_secs(2));
+    }
+
+    /// agent には server より少し早い deadline を渡し、途中の結果（Incomplete）を返す間を残す
+    #[tokio::test(start_paused = true)]
+    async fn agent_deadline_leaves_room_to_return_partial_results() {
+        let (server, _) = server_from(&[(DEADLINE_ENV, "5")], config());
+        let started = Instant::now();
+        let r = call_fake(&server, json!({ "q": "x", "partial_at_deadline": true })).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text_of(&r).contains("stopped at the deadline"), "{r}");
+        assert_eq!(r["structuredContent"]["files"], json!(["a.rs"]), "{r}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
