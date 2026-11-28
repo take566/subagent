@@ -178,7 +178,7 @@ Claude（既定 `claude-opus-5-5`、往復 25 回まで、1 タスクの token �
 
 `execute`（`full` のみ）の引数は `action`（必須、空でない文字列）、`task_id`（任意、空でない文字列。省略時は `task-<uuid>`）、`parameters`（任意、object）です。型が違うと `Error: Invalid arguments: ...` を返します。
 
-1 回の tools/call は、request を受けた時から `SUBAGENT_DEADLINE_SECS` 秒（既定 540）で打ち切って `Error: Deadline exceeded ...` を返します（`MAX_CONCURRENT` の待ちも含みます）。client の `notifications/cancelled` でも打ち切ります（実行中の子プロセスも止め、取り消した request には応答も進捗も送りません）。request の `_meta.progressToken` があれば `notifications/progress` を送ります（開始・LLM との往復ごと・終了。`progress` は 1 ずつ増え、終了の通知だけ `total` が付き、応答より前に届きます。応答の後には送りません。通知を 2 秒以内に送れない時はその通知を諦め、呼び出しは止めません）。
+1 回の tools/call は、request を受けた時から `SUBAGENT_DEADLINE_SECS` 秒（既定 540）で打ち切って `Error: Deadline exceeded ...` を返します（`MAX_CONCURRENT` の待ちも含みます）。typed tool には、それより少し早い deadline（`min(2 秒, deadline までの時間の 1/10)` だけ早める）を渡すので、通常は各 tool が自分で止まり、自分の結果かエラーを返します（codegen は途中で書いたファイルを含む partial の結果（isError）、research は出典か本文があれば `partial: true` の結果、document / review は自分の deadline のエラー）。Claude API の送信の枠（同時送信数の上限）の待ちも、この deadline に含めます。client の `notifications/cancelled` でも打ち切ります（実行中の子プロセスも止め、取り消した request には応答も進捗も送りません）。request の `_meta.progressToken` があれば `notifications/progress` を送ります（開始・LLM との往復ごと・終了。`progress` は 1 ずつ増え、終了の通知だけ `total` が付き、応答より前に届きます。応答の後には送りません。通知を 2 秒以内に送れない時はその通知を諦め、呼び出しは止めません）。
 
 | 環境変数 | 意味 |
 |---|---|

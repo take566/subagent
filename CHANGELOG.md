@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### deadline の修正
+- typed tool（`CallCtx::deadline`）には server の deadline より `min(2 秒, 全体の 1/10)` 早い deadline を渡す。以前は同じ時刻だったので、agent が deadline で止まって途中の結果（codegen の書いたファイルの一覧など）をまとめる前に server の timer が切れ、`Error: Deadline exceeded ...` だけが返ることがあった
+- Claude API の送信の枠（`max_concurrency`）の待ちも deadline に含める。以前は残り時間を枠を待つ前に計算したので、枠の待ちの分だけ deadline を過ぎて request が走った。枠を待つ間に deadline を過ぎたら送らずに `DeadlineExceeded`（予約も課金もしない）
+- `McpEnv::deadline` のコメントを実装に合わせた（不正な値は既定値にならず設定エラー）
+
 ### Phase 3b（document の typed tool）
 - `document` の typed tool は LLM（Claude）が文書を書く（`mode: "llm"`、既定）。`mode: "verbatim"` は LLM 無しで従来どおり保存する。出力は workspace の `docs/generated-<timestamp>-<8 桁の hex>.<ext>`（並行呼び出しでも上書きしない）。結果は `{path, format, mode, title, bytes, tokens_used, stop_reason}`。`content` は llm で 60000 文字まで
 - **挙動の変更**: verbatim の `html` は `content` の `&` `<` `>` を escape してから `<pre>` で包む（3a の仮実装・`execute` は escape しない）
