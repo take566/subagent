@@ -65,7 +65,7 @@ impl DocumentAgent {
         SubagentConfig {
             id: "document-001".into(),
             name: "DocumentAgent".into(),
-            version: "1.0.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             role: RoleConfig {
                 description: "ドキュメント作成・編集".into(),
                 capabilities: vec![

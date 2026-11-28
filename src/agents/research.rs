@@ -58,7 +58,7 @@ impl ResearchAgent {
         SubagentConfig {
             id: "research-001".into(),
             name: "ResearchAgent".into(),
-            version: "1.0.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             role: RoleConfig {
                 description: "情報収集と要約を担当".into(),
                 capabilities: vec![

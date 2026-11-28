@@ -176,7 +176,7 @@ impl ReviewAgent {
         SubagentConfig {
             id: "review-001".into(),
             name: "ReviewAgent".into(),
-            version: "1.0.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             role: RoleConfig {
                 description: "コードレビュー・品質チェック".into(),
                 capabilities: vec![
