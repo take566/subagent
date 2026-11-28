@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-29
+
+Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release binary）をまとめた最初の release。
+
+### 破壊的変更（概要）
+- MCP server の既定は `SUBAGENT_MCP_MODE=hermes`: 各 server は typed tool（`research` / `codegen` / `review` / `document`）を 1 つだけ公開する。従来の direct tool と `execute` は `SUBAGENT_MCP_MODE=full` の時だけ
+- typed tool は LLM（Claude、`SUBAGENT_ANTHROPIC_API_KEY`）で動く。鍵が無ければ mock の結果を返さずに `LLM is not configured` の isError
+- ファイル操作とコマンドは sandbox（`SUBAGENT_ROOTS`、`SUBAGENT_CODEGEN_ALLOWED_COMMANDS`）に閉じ込めた。shell は使わない
+- bin の引数: `--version` は `<bin> <version>` を出して exit 0。それ以外の引数は usage を stderr に出して exit 2（server は起動しない。以前は引数を無視して起動した）
+- initialize の `serverInfo.version` は Cargo の package.version（以前は `1.0.0` 固定）
+
+### Phase 4（release binary）
+- `.github/workflows/release.yml`: `v<major>.<minor>.<patch>` の tag で Linux x86_64（glibc）/ macOS arm64 / Windows x86_64 の binary を作り、別 job で smoke test してから GitHub Release に `hermes-subagent-<agent>-<target>[.exe]`（12 個）と `SHA256SUMS`、`THIRD-PARTY-LICENSES.html` を載せる。build provenance の attestation 付き。PR と `workflow_dispatch` では build と検査だけ
+- `[profile.release]`: `lto = "thin"`、`codegen-units = 1`、`strip = true`。Windows は CRT を静的リンクする（VC++ 再頒布パッケージが要らない）
+- `tests/release_smoke.rs`: bin（または `SUBAGENT_RELEASE_BIN_DIR` の release asset）を起動し、serverInfo、hermes の tools/list、ダミーの鍵で外へ通信しないこと、feature 無しの `replay` で exit 2、`--version`、不明な引数で exit 2、stdin を閉じると終わることを確かめる
+- `LICENSE`（MIT）を追加した。cargo-about の設定（`about.toml` / `about.hbs`）
+- cargo-deny の対象に `aarch64-apple-darwin` を足した
+
+### Phase 3e（codegen の typed tool）
+- `codegen` の typed tool は Claude が text editor tool（`str_replace_based_edit_tool`: view / create / str_replace / insert）で workspace にコードを書く。変更したファイルは呼び出しごとに `{path, kind: created|modified}` で返す（並行呼び出しで混ざらない）
+- deadline と cancel の後は書かない（Workspace の lock の中で確かめる）。`.git` への書き込みは拒否する。途中結果は `Error::Incomplete` で structuredContent に載せ、エラー文字列とログには要約だけを出す
+- `files` 入力は nonce 付きの untrusted ブロックで渡し、上限を設ける。1 応答の tool_result は合計 20 万文字まで。`allow_commands` はまだ無効
+
+### Phase 3d（research の typed tool）
+- `research` の typed tool は Claude が `web_search` / `web_fetch`（server tool、`max_uses`・`max_content_tokens`・`allowed_domains`）で調べる。結果は `summary` / `sources` / `citations` / `search_errors` / `grounded` / `partial`
+- 応答には untrusted の印（`untrusted_notice`）と後続のエージェント向けの plain text を付け、`cited_text` は返さない。出典を得た後の失敗は `partial` で返す
+- runner は送信前に予算を見積もって確かめる（全エージェント）
+
+### Phase 3c（review の typed tool）
+- `review` の typed tool は Claude が structured output でレビューする。入力は `code` か workspace 内の `path` のどちらか一方（上限 12 万文字、予算 15 万 token、`max_tokens` 32000）。issue の `type` は error / warning / info
+- コードと lint の出力は nonce 付きの untrusted ブロックで渡す。lint の起動失敗は `lint_error` で返す
+
+### Phase 1（LLM の土台）
+- `llm` モジュール: Claude Messages API の型、`LlmClient` trait と偽 client、`AnthropicClient`（retry、token の上限、`SUBAGENT_MAX_TOKENS_PER_DAY` の 1 日上限）、tool 実行の往復を回す `ConversationRunner`（部分結果を返す）
+
 ### Phase 3b（document の typed tool）
 - `document` の typed tool は LLM（Claude）が文書を書く（`mode: "llm"`、既定）。`mode: "verbatim"` は LLM 無しで従来どおり保存する。出力は workspace の `docs/generated-<timestamp>-<8 桁の hex>.<ext>`（並行呼び出しでも上書きしない）。結果は `{path, format, mode, title, bytes, tokens_used, stop_reason}`。`content` は llm で 60000 文字まで
 - **挙動の変更**: verbatim の `html` は `content` の `&` `<` `>` を escape してから `<pre>` で包む（3a の仮実装・`execute` は escape しない）

@@ -189,7 +189,7 @@ impl CodeGenAgent {
         SubagentConfig {
             id: "codegen-001".into(),
             name: "CodeGenAgent".into(),
-            version: "1.0.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             role: RoleConfig {
                 description: "コード生成・リファクタリング".into(),
                 capabilities: vec![

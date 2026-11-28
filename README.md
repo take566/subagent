@@ -1,6 +1,6 @@
 # Subagent System
 
-Subagentシステムは、メインエージェント（Orchestrator）から特定のタスクを委譲され、専門的な処理を実行する自律的なコンポーネントです。Rust で実装しています（v1.1.0 で TypeScript から移植）。
+Subagentシステムは、メインエージェント（Orchestrator）から特定のタスクを委譲され、専門的な処理を実行する自律的なコンポーネントです。Rust で実装しています（v1.1.0 で TypeScript から移植）。各 MCP server の binary は [Release binaries](#release-binaries) から入手できます。
 
 ## 機能
 
@@ -37,6 +37,7 @@ RustSec に新しい勧告が出ると PR でも `deny` が失敗します。す
 依存と GitHub Actions の更新は Dependabot（`.github/dependabot.yml`）が週に一度 PR を作ります。
 依存の更新で必要な Rust の版が上がると `msrv` ジョブが失敗します。その場合は Cargo.toml の `rust-version` と `msrv` ジョブの toolchain を一緒に上げてください。
 GitHub はリポジトリに 60 日間動きがないと定期実行を止めるので、その場合は Actions の画面から再度有効にしてください。
+release binary は別の workflow（`.github/workflows/release.yml`）が作ります（[Release binaries](#release-binaries)）。
 
 ## 使用方法
 
@@ -121,6 +122,74 @@ o.register_subagent(Arc::new(CodeGenAgent::with_options(
 ```bash
 cargo run --example basic_usage
 ```
+
+## Release binaries
+
+`v<major>.<minor>.<patch>` の tag を push すると `.github/workflows/release.yml` が binary を作り、
+[GitHub Releases](https://github.com/take566/subagent/releases) に載せます（PR と手動実行では build と検査だけ）。
+3 target の build と、それぞれの OS での smoke test（`tests/release_smoke.rs`）が全部通ってから公開します。
+
+| target | 動く環境 |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Linux x86_64（glibc 2.35 以降。ubuntu-22.04 で build。WSL の Ubuntu 22.04 / 24.04 を含む） |
+| `aarch64-apple-darwin` | macOS 13 以降の Apple Silicon |
+| `x86_64-pc-windows-msvc` | Windows 10 / 11 x86_64（CRT は静的リンク。VC++ 再頒布パッケージは要りません） |
+
+asset は archive にせず、binary をそのまま載せます（12 個）。
+
+- `hermes-subagent-<agent>-<target>[.exe]`: `<agent>` は `research` / `codegen` / `review` / `document`（Cargo の bin `<agent>-server` と同じもの。`--version` は `<agent>-server <version>` を出します）
+- `SHA256SUMS`: 上の binary と `THIRD-PARTY-LICENSES.html` の SHA-256
+- `THIRD-PARTY-LICENSES.html`: binary に入っている依存クレートのライセンス（[cargo-about](https://github.com/EmbarkStudios/cargo-about)、設定は `about.toml` / `about.hbs`）
+
+binary は feature `replay` 無しで build しています（`SUBAGENT_LLM_BACKEND=replay` では起動せず exit 2）。
+引数は `--version` だけで、それ以外の引数を渡すと usage を stderr に出して exit 2 で終わります（server は起動しません）。
+
+### 確かめ方
+
+使う binary と `SHA256SUMS` を同じディレクトリに落としてから:
+
+```bash
+# Linux / WSL
+sha256sum -c SHA256SUMS --ignore-missing
+# macOS
+shasum -a 256 -c SHA256SUMS --ignore-missing
+# どちらでも（GitHub CLI）: この repository の release.yml が build したことを確かめる
+gh attestation verify hermes-subagent-research-x86_64-unknown-linux-gnu --repo take566/subagent
+```
+
+binary には署名（macOS の notarization、Windows の Authenticode）をしていません。
+macOS でブラウザから落とした binary は quarantine 属性が付いて起動できないので、hash を確かめてから
+`xattr -d com.apple.quarantine <file>` で外してください（`curl` や `gh release download` で落とした場合は付きません）。
+Linux / macOS では `chmod +x <file>` が要ります。
+
+### 実行時の環境変数
+
+設定はすべて環境変数で渡します（詳細は下の各節）。
+
+| 変数 | 内容 |
+| --- | --- |
+| `SUBAGENT_ANTHROPIC_API_KEY`（無ければ `ANTHROPIC_API_KEY`） | Claude API の鍵。typed tool に必要 |
+| `SUBAGENT_ROOTS` | ファイルを扱う workspace の root（codegen / review / document） |
+| `SUBAGENT_MCP_MODE` | `hermes`（既定、typed tool だけ）/ `full` |
+| `SUBAGENT_DEADLINE_SECS` | tools/call の打ち切り（既定 540 秒） |
+| `SUBAGENT_MAX_TOKENS_PER_DAY` | server process ごとの 1 日の token 上限 |
+| `SUBAGENT_[<AGENT>_]MODEL` / `_EFFORT` / `_TOKEN_BUDGET` | model・effort・呼び出しごとの token 予算（`<AGENT>` は `RESEARCH` など） |
+| `SUBAGENT_LLM_BACKEND` | 空か `anthropic`（release binary では `replay` は使えません） |
+| `SUBAGENT_CODEGEN_ALLOWED_COMMANDS` / `SUBAGENT_COMMAND_TIMEOUT_SECS` | 実行を許す program と timeout（既定は実行しない） |
+| `SUBAGENT_MAX_FILES` / `SUBAGENT_MAX_FILE_BYTES` | タスクごとのファイル数・サイズの上限 |
+| `SUBAGENT_REVIEW_LINT_COMMAND` | review の `lint: true` で動かすコマンド |
+| `NOTION_TOKEN` | document の Notion ツール（`full` のみ） |
+| `AGENT_ID` / `MAX_CONCURRENT` | agent id の上書き、tools/call の同時実行数 |
+| `SUBAGENT_LOG_LEVEL` | ログの level（stderr に出ます。`off` で止める） |
+
+### release の手順と rollback
+
+1. `Cargo.toml` / `Cargo.lock` の version と `CHANGELOG.md` の `## [<version>] - <日付>` を PR で更新して master に merge する（release notes はこの節。無いか空なら release は失敗する）
+2. master の commit に `v<version>` の tag を付けて push する（tag と Cargo の version が違う、master に無い commit、`-rc` などの prerelease の tag は失敗する）
+3. workflow は draft の release に asset を載せ、落とし直して hash を確かめてから公開する。途中で失敗したら再実行すれば draft を上書きして続ける（公開済みの release には触らない）
+
+rollback は release を消さずに、使う側（hermes-agent-config の `config/hermes/subagent.version`）の version と sha256 を前の release に戻します。
+公開した release の asset は差し替えません。直すときは version を上げて新しい release を作ります。
 
 ## MCPサーバー
 
@@ -299,4 +368,4 @@ tests/
 
 ## ライセンス
 
-MIT
+MIT（[LICENSE](LICENSE)）。release binary に入っている依存のライセンスは release の `THIRD-PARTY-LICENSES.html`。

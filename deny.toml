@@ -2,10 +2,11 @@
 # https://embarkstudios.github.io/cargo-deny/
 
 [graph]
-# CI で動かす OS 向けの依存だけを検査する
+# CI で動かす OS と release binary（release.yml の matrix）向けの依存だけを検査する
 targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
 ]
 all-features = true
 

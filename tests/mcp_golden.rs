@@ -269,8 +269,11 @@ fn check_server_against_ts(agent: &str, bin: &str) {
         init["serverInfo"]["name"], golden["serverInfo"]["name"],
         "{agent}: serverInfo.name"
     );
+    // 意図した差分: TS 版は "1.0.0" 固定。Rust 版は Cargo の package.version を返す
+    assert_eq!(golden["serverInfo"]["version"], "1.0.0");
     assert_eq!(
-        init["serverInfo"]["version"], golden["serverInfo"]["version"],
+        init["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION"),
         "{agent}: serverInfo.version"
     );
 
@@ -432,7 +435,14 @@ fn check_rust_golden(agent: &str, bin: &str) {
 
     // 既定（hermes）
     let mut c = Client::spawn_rooted(bin, dir.path(), &[]);
-    let init = c.initialize();
+    let mut init = c.initialize();
+    // serverInfo.version は Cargo の package.version。version を上げても golden を書き直さないよう置き換える
+    assert_eq!(
+        init["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "{agent}: serverInfo.version"
+    );
+    init["serverInfo"]["version"] = json!("<CARGO_PKG_VERSION>");
     let hermes = c.request("tools/list", json!({}));
     let mut typed_errors = vec![];
     for (label, call) in typed_error_cases(agent) {

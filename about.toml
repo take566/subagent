@@ -1,0 +1,23 @@
+# cargo-about の設定（release.yml が THIRD-PARTY-LICENSES.html を作って release に添付する）
+# https://embarkstudios.github.io/cargo-about/
+# 許可するライセンスは deny.toml の [licenses] allow と揃える
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "CC0-1.0",
+]
+# release binary の対象（release.yml の matrix と deny.toml の [graph] targets）
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+# dev-dependencies は binary に入らない
+ignore-dev-dependencies = true
+ignore-build-dependencies = false

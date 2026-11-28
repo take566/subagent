@@ -4,6 +4,7 @@
 //! 専門の Subagent（Research / CodeGen / Review / Document）が実行する。
 
 pub mod agents;
+pub mod cli;
 pub mod core;
 pub mod error;
 pub mod llm;
