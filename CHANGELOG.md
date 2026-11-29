@@ -9,6 +9,10 @@
 ### bin の引数
 - `--help` / `-h`（それだけを渡した時）は usage を stdout に出して exit 0。以前は不明な引数と同じく stderr に出して exit 2 だった。usage は `Usage: <bin> [--version | --help]`
 
+### CI・release
+- release.yml は PR で paths の絞り込みをやめ、毎回走る。新しい job `release-ready`（check / build / verify / assemble が全部 success の時だけ成功。`if: always()`）を master の必須チェックにする。assemble を直接必須にしないのは、前の job が失敗すると assemble が skipped になり、必須チェックでは skipped が成功と数えられるため
+- `v*` の tag を ruleset で守る: 作成は repository の admin だけ、上書きと削除は admin も不可（ruleset を無効にしない限り）
+
 ### ドキュメント
 - README の attestation の確かめ方に `--signer-workflow` と `--source-ref` を足した（tag から release.yml が build したものだけを受け入れる）
 

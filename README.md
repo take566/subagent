@@ -128,6 +128,8 @@ cargo run --example basic_usage
 `v<major>.<minor>.<patch>` の tag を push すると `.github/workflows/release.yml` が binary を作り、
 [GitHub Releases](https://github.com/take566/subagent/releases) に載せます（PR と手動実行では build・検査と、載せるものを揃える `assemble` まで。公開はしない）。
 3 target の build と、それぞれの OS での smoke test（`tests/release_smoke.rs`）が全部通ってから公開します。
+PR では毎回（変更したファイルに関係なく）この workflow が走り、check〜assemble が全部成功した時だけ成功する `release-ready` が master の必須チェックです。
+`v*` の tag は ruleset で守っています。作れるのは repository の admin だけで、作った後は admin も上書き・削除できません（ruleset 自体を無効にしない限り）。
 
 | target | 動く環境 |
 | --- | --- |
@@ -190,7 +192,7 @@ Linux / macOS では `chmod +x <file>` が要ります。
 ### release の手順と rollback
 
 1. `Cargo.toml` / `Cargo.lock` の version と `CHANGELOG.md` の `## [<version>] - <日付>` を PR で更新して master に merge する（release notes はこの節。無いか空なら PR の release.yml も失敗する）。tag を付ける前に、CHANGELOG の日付を tag を付ける日に直す
-2. master の commit に `v<version>` の tag を付けて push する（tag と Cargo の version が違う、master に無い commit、`-rc` などの prerelease の tag は失敗する）
+2. master の commit に `v<version>` の tag を付けて push する（tag と Cargo の version が違う、master に無い commit、`-rc` などの prerelease の tag は失敗する）。tag は付け直せないので、commit を確かめてから push する。check で失敗した tag の version は使えなくなるので、次の patch version で付け直す
 3. workflow は tag が build した commit を指していることを確かめ、draft の release に asset を載せ、落とし直して hash を確かめてから公開する。途中で失敗したら再実行すれば draft を上書きして続ける（公開済みの release には触らない）
 
 rollback は release を消さずに、使う側（hermes-agent-config の `config/hermes/subagent.version`）の version と sha256 を前の release に戻します。

@@ -2,25 +2,14 @@ name: Release
 
 # v<major>.<minor>.<patch> の tag を push すると、3 target の binary を作って確かめ、載せるものを揃えてから
 # GitHub Release に載せる。PR と手動実行（workflow_dispatch）は揃えるところ（assemble）までで、release は作らない。
+# release-ready は check〜assemble が全部成功した時だけ成功する job で、master の必須チェックにしている。
 # 手順と rollback は README の「Release binaries」。
 on:
   push:
     tags: ["v*.*.*"]
+  # paths で絞らない: release-ready を master の必須チェックにしているので、どの PR でも走らせる
+  # （絞ると、対象外の PR ではチェックが来ずに待ちのまま merge できなくなる）
   pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - Cargo.toml
-      - Cargo.lock
-      - src/**
-      - tests/release_smoke.rs
-      - deny.toml
-      - about.toml
-      - about.hbs
-      - CHANGELOG.md
-      - build.rs
-      - .cargo/**
-      - rust-toolchain
-      - rust-toolchain.toml
   workflow_dispatch:
 
 permissions:
@@ -401,3 +390,27 @@ jobs:
             exit 1
           fi
           gh release edit "$TAG" --draft=false
+
+  # master の必須チェック。assemble を直接必須にしないのは、build などが失敗すると assemble は skipped に
+  # なり、GitHub は必須チェックの skipped を成功と数えるため。この job は always() で必ず走り、
+  # 全部が success の時だけ成功する（`!cancelled()` にしない: cancel された run で skipped になって通る）。
+  # needs に publish は入れない（tag push 以外では常に skipped）
+  release-ready:
+    name: release-ready
+    needs: [check, build, verify, assemble]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check〜assemble が全部成功したか
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(", ")')
+          if [ -n "$bad" ]; then
+            echo "::error::成功していない job: $bad"
+            exit 1
+          fi
