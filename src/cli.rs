@@ -1,7 +1,8 @@
 //! MCP server の bin が受け付けるコマンドライン引数。
 //!
 //! 引数が無ければ stdio の MCP server として動く。`--version` は `<bin> <version>` を出して
-//! exit 0、それ以外の引数（`--help` を含む）は usage を stderr に出して exit 2（server は起動しない）。
+//! exit 0、`--help`（`-h`）は usage を stdout に出して exit 0、それ以外の引数は usage を stderr に
+//! 出して exit 2（いずれも server は起動しない）。
 //! 設定は引数ではなく環境変数で渡す（README）。
 
 use std::ffi::OsString;
@@ -14,6 +15,8 @@ pub enum CliAction {
     Serve,
     /// `--version` だけ
     Version,
+    /// `--help` か `-h` だけ
+    Help,
     /// それ以外
     Usage,
 }
@@ -24,6 +27,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> CliAction {
     match (args.next(), args.next()) {
         (None, _) => CliAction::Serve,
         (Some(a), None) if a == "--version" => CliAction::Version,
+        (Some(a), None) if a == "--help" || a == "-h" => CliAction::Help,
         _ => CliAction::Usage,
     }
 }
@@ -36,7 +40,7 @@ pub fn version_line(bin: &str) -> String {
 /// usage の文面
 pub fn usage(bin: &str) -> String {
     format!(
-        "Usage: {bin} [--version]\n\n\
+        "Usage: {bin} [--version | --help]\n\n\
          Runs the MCP server over stdio when started without arguments.\n\
          Configuration is read from environment variables (see README).\n"
     )
@@ -49,6 +53,12 @@ pub fn handle_args(bin: &str) {
         CliAction::Version => {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{}", version_line(bin));
+            let _ = out.flush();
+            std::process::exit(0);
+        }
+        CliAction::Help => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(usage(bin).as_bytes());
             let _ = out.flush();
             std::process::exit(0);
         }
@@ -84,11 +94,18 @@ mod tests {
     }
 
     #[test]
+    fn help_flag_alone_prints_help() {
+        assert_eq!(parse(&["--help"]), CliAction::Help);
+        assert_eq!(parse(&["-h"]), CliAction::Help);
+    }
+
+    #[test]
     fn anything_else_is_usage() {
         for args in [
-            &["--help"][..],
-            &["-h"],
-            &["-V"],
+            &["-V"][..],
+            &["--help", "x"],
+            &["-h", "--version"],
+            &["--HELP"],
             &["version"],
             &["--version", "x"],
             &["x", "--version"],
@@ -112,6 +129,9 @@ mod tests {
     #[test]
     fn usage_names_the_bin() {
         let u = usage("review-server");
-        assert!(u.starts_with("Usage: review-server [--version]\n"), "{u}");
+        assert!(
+            u.starts_with("Usage: review-server [--version | --help]\n"),
+            "{u}"
+        );
     }
 }

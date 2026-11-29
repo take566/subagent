@@ -126,7 +126,7 @@ cargo run --example basic_usage
 ## Release binaries
 
 `v<major>.<minor>.<patch>` の tag を push すると `.github/workflows/release.yml` が binary を作り、
-[GitHub Releases](https://github.com/take566/subagent/releases) に載せます（PR と手動実行では build と検査だけ）。
+[GitHub Releases](https://github.com/take566/subagent/releases) に載せます（PR と手動実行では build・検査と、載せるものを揃える `assemble` まで。公開はしない）。
 3 target の build と、それぞれの OS での smoke test（`tests/release_smoke.rs`）が全部通ってから公開します。
 
 | target | 動く環境 |
@@ -145,7 +145,7 @@ runner の ubuntu-22.04 が廃止されたら、ubuntu-24.04（glibc 2.39）に�
 - `THIRD-PARTY-LICENSES.html`: binary に入っている依存クレートのライセンス（[cargo-about](https://github.com/EmbarkStudios/cargo-about)、設定は `about.toml` / `about.hbs`）
 
 binary は feature `replay` 無しで build しています（`SUBAGENT_LLM_BACKEND=replay` では起動せず exit 2）。
-引数は `--version` だけで、それ以外の引数を渡すと usage を stderr に出して exit 2 で終わります（server は起動しません）。
+引数は `--version`（version を出して exit 0）と `--help` / `-h`（usage を stdout に出して exit 0）だけです。それ以外の引数を渡すと usage を stderr に出して exit 2 で終わります（どの場合も server は起動しません）。
 
 ### 確かめ方
 
@@ -156,8 +156,10 @@ binary は feature `replay` 無しで build しています（`SUBAGENT_LLM_BACK
 sha256sum -c SHA256SUMS --ignore-missing
 # macOS
 shasum -a 256 -c SHA256SUMS --ignore-missing
-# どちらでも（GitHub CLI）: この repository の release.yml が build したことを確かめる
-gh attestation verify hermes-subagent-research-x86_64-unknown-linux-gnu --repo take566/subagent
+# どちらでも（GitHub CLI）: この repository の release.yml が、その version の tag から build したことを確かめる
+gh attestation verify hermes-subagent-research-x86_64-unknown-linux-gnu --repo take566/subagent \
+  --signer-workflow take566/subagent/.github/workflows/release.yml \
+  --source-ref refs/tags/v<version>
 ```
 
 binary には署名（macOS の notarization、Windows の Authenticode）をしていません。
@@ -275,6 +277,7 @@ Claude（既定 `claude-opus-5-5`、往復 25 回まで、1 タスクの token �
 ### sandbox（ファイルとコマンドの制限）
 
 ファイルを扱うツール（CodeGen の `file_create` / `str_replace`、Review の `view`）は `SUBAGENT_ROOTS` の中だけを扱います。
+結果に載る path（`file_create` の `path`、`execute` の codegen の `files[].path` / `test_files[].path`、document の `document_path`）は、最初の root からの相対パスで区切りは `/` です（例: `docs/n.md`）。そのまま次のツールの入力に使えます。
 
 - path は root からの相対パスだけ。絶対パス、`..`、`C:` などのドライブ指定、`\\?\` / UNC（`\\server\share`）、`:`（NTFS の代替データストリーム）、Windows の予約名（`CON` / `NUL` / `COM1` など。拡張子付きも）、末尾のドット・空白は拒否します（OS に関係なく）
 - symlink / junction で root の外を指していれば拒否します。open した後にも handle の実パスを確かめるので、確認と open の間に差し替えられても root の外の中身は読まず、書きもしません

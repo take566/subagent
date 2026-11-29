@@ -85,8 +85,12 @@ async fn parallel_writes_into_base_dir() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(doc.ends_with(".md"));
-    assert_eq!(std::fs::read_to_string(doc).unwrap(), "# T");
+    // document_path は base_dir からの相対 path
+    assert!(doc.starts_with("docs/") && doc.ends_with(".md"), "{doc}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(&doc)).unwrap(),
+        "# T"
+    );
 }
 
 #[tokio::test]
