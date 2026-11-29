@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-11-29
+
+`file_create` の結果の path を workspace からの相対パスにした破壊的変更を含む release。
+
 ### 破壊的変更
 - `file_create` の結果の `path` は、workspace の最初の root（`SUBAGENT_ROOTS` の先頭、または `with_options` の `base_dir`）からの相対パスで、区切りは `/`（`./a//b`、`a\b` は `a/b`）。以前は「設定どおりの root + 相対パス」の絶対パスで、Windows では `C:/ws\d\n.md` のように区切りが混ざり、sandbox が絶対パスを拒否するので次のツールの入力に使えなかった。同じ値を使う codegen の `execute` の `files[].path` / `test_files[].path` と document の `execute` の `document_path`（Orchestrator の結果にも載る）も相対パスになる。fs の path として使う場合は root と join すること
 - `Workspace::display_path` を `Workspace::relative_path`（`String` を返す）に置き換えた
