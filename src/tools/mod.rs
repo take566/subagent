@@ -83,11 +83,11 @@ impl Tool for FileCreateTool {
         let size = js_len(&content);
         let shown = on_workspace(&self.sandbox, move |ws| {
             ws.create(&path, &content)?;
-            ws.display_path(&path)
+            ws.relative_path(&path)
         })
         .await?;
         Ok(json!({
-            "path": shown.to_string_lossy(),
+            "path": shown,
             "created": true,
             "size": size,
         }))
@@ -502,12 +502,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r["size"], 14); // UTF-16 単位（JS の length と同じ）
-        assert_eq!(
-            r["path"],
-            json!(dir.path().join("a").join("b.txt").to_string_lossy())
-        );
+        // 結果の path は workspace（最初の root）からの相対 path で、区切りは `/`。
+        // そのまま view / str_replace / file_create の入力に使える
+        assert_eq!(r["path"], "a/b.txt");
         let p = dir.path().join("a/b.txt");
         assert!(p.exists());
+        for (input, shown) in [("./a//c.txt", "a/c.txt"), ("a\\d.txt", "a/d.txt")] {
+            let r = FileCreateTool::new(sb.clone())
+                .invoke(map(json!({"path": input, "content": "x"})))
+                .await
+                .unwrap();
+            assert_eq!(r["path"], shown, "{input}");
+            assert!(dir.path().join(shown).exists(), "{input}");
+        }
 
         // search はリテラル（TS #53）。`fo+` は正規表現として解釈されないので一致しない
         let r = StrReplaceTool::new(sb.clone())

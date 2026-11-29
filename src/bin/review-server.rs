@@ -1,6 +1,6 @@
 //! Review Agent MCP Server
 //!
-//! 引数は `--version` だけ（[`subagent::cli`]）。
+//! 引数は `--version` と `--help` / `-h` だけ（[`subagent::cli`]）。
 //! 環境変数（`AGENT_ID` / `MAX_CONCURRENT` / `SUBAGENT_MCP_MODE` / `SUBAGENT_DEADLINE_SECS`、
 //! LLM の backend と設定）は [`mcp::run_stdio`] が反映する。typed tool の `lint: true` で
 //! 実行するコマンドは `SUBAGENT_REVIEW_LINT_COMMAND`。

@@ -490,12 +490,10 @@ impl Workspace {
         self.verify_handle(file, "the opened file")
     }
 
-    /// 表示用の path（設定どおりの root + 相対 path）
-    pub fn display_path(&self, rel: &str) -> Result<PathBuf> {
-        let parts = validate_relative(rel)?;
-        Ok(parts
-            .iter()
-            .fold(self.root().to_path_buf(), |p, c| p.join(c)))
+    /// 結果に載せる path: 検証した相対 path を `/` でつないだもの（`./a//b`、`a\b` は `a/b`）。
+    /// [`FileChange::path`] と同じ形で、そのまま file_create / str_replace / view の入力に使える
+    pub fn relative_path(&self, rel: &str) -> Result<String> {
+        Ok(validate_relative(rel)?.join("/"))
     }
 
     /// 相対 path を検証して、canonical な root 基準の path にする。

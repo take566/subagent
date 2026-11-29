@@ -333,6 +333,28 @@ fn check_server_against_ts(agent: &str, bin: &str) {
             // 意図した差分（CHANGELOG 1.1.0）: Notion ツールの引数エラーには `Invalid parameter: ` が付く
             exp_v = json!(text.replacen("Error: ", "Error: Invalid parameter: ", 1));
         }
+        // 意図した差分: file_create の結果の path は workspace からの相対 path（TS 版は root + 相対）。
+        // 文字列全体ではなく、path の field だけを直す
+        let strip_work = |v: &mut Value| {
+            let rel = v
+                .as_str()
+                .and_then(|s| s.strip_prefix("<WORK>/"))
+                .map(str::to_string)
+                .unwrap_or_else(|| panic!("{agent}/{name}: expected a <WORK>/ path: {v}"));
+            *v = json!(rel);
+        };
+        match (agent, name) {
+            ("codegen", "file_create") => strip_work(&mut exp_v["path"]),
+            ("codegen", "execute") => {
+                for key in ["files", "test_files"] {
+                    for f in exp_v["result"][key].as_array_mut().unwrap() {
+                        strip_work(&mut f["path"]);
+                    }
+                }
+            }
+            ("document", "execute") => strip_work(&mut exp_v["result"]["document_path"]),
+            _ => {}
+        }
         assert_eq!(got_v, exp_v, "{agent}/{name}: result");
     }
 
@@ -1224,4 +1246,41 @@ fn direct_tool_calls_count_files_per_call() {
         );
         assert!(!err, "call {i}: {text}");
     }
+}
+
+/// full の file_create は workspace からの相対 path（区切りは `/`）を返し、
+/// その値をそのまま str_replace の入力に使える。execute の files も同じ形（normalize を通さずに見る）
+#[test]
+fn file_create_returns_a_relative_path_usable_as_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::spawn_rooted(env!("CARGO_BIN_EXE_codegen-server"), dir.path(), &[FULL]);
+    c.initialize();
+    let (err, text) = c.call(
+        "file_create",
+        json!({ "path": "d\\n.md", "content": "hello" }),
+    );
+    assert!(!err, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["path"], "d/n.md", "{text}");
+    let (err, text) = c.call(
+        "str_replace",
+        json!({ "file": v["path"], "search": "hello", "replace": "bye" }),
+    );
+    assert!(!err, "{text}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("d/n.md")).unwrap(),
+        "bye"
+    );
+
+    let (err, text) = c.call(
+        "execute",
+        json!({ "action": "codegen", "parameters": { "specification": "x" } }),
+    );
+    assert!(!err, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["result"]["files"][0]["path"], "generated.ts", "{text}");
+    assert_eq!(
+        v["result"]["test_files"][0]["path"], "generated.ts.test.ts",
+        "{text}"
+    );
 }

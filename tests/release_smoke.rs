@@ -4,7 +4,7 @@
 //!   （普段の `cargo test` でも走る）。
 //! - `SUBAGENT_RELEASE_BIN_DIR` があれば、そこにある release asset
 //!   `hermes-subagent-<agent>[.exe]` を確かめる。4 つとも無ければ失敗する（release.yml の verify）。
-//! - 期待する version は `SUBAGENT_RELEASE_EXPECT_VERSION`（tag から `v` を除いた値）、無ければ
+//! - 期待する version は `SUBAGENT_RELEASE_EXPECT_VERSION`（release.yml は Cargo.toml の version を渡す。tag push の時は `check` job で tag と一致することを確かめ済み）、無ければ
 //!   `CARGO_PKG_VERSION`。
 //!
 //! 子プロセスには API 鍵・`SUBAGENT_*` / `ANTHROPIC_*` などの env を渡さない（鍵が要る確認だけ
@@ -543,10 +543,11 @@ fn version_flag_prints_the_bin_name_and_version() {
 fn other_arguments_print_usage_and_exit_2_without_serving() {
     for bin in bins() {
         for args in [
-            &["--help"][..],
-            &["-V"],
+            &["-V"][..],
             &["serve"],
             &["--version", "extra"],
+            &["--help", "extra"],
+            &["--HELP"],
             &[""],
         ] {
             let (status, out, err) = run_args(&bin, args);
@@ -557,6 +558,22 @@ fn other_arguments_print_usage_and_exit_2_without_serving() {
                 "{}: {args:?}: stderr {err:?}",
                 bin.agent
             );
+        }
+    }
+}
+
+#[test]
+fn help_prints_usage_to_stdout_and_exits_0_without_serving() {
+    for bin in bins() {
+        for args in [&["--help"][..], &["-h"]] {
+            let (status, out, err) = run_args(&bin, args);
+            assert_eq!(status.code(), Some(0), "{}: {args:?}: {err}", bin.agent);
+            assert!(
+                out.starts_with(&format!("Usage: {} ", bin.cargo_name)),
+                "{}: {args:?}: stdout {out:?}",
+                bin.agent
+            );
+            assert!(err.is_empty(), "{}: {args:?}: stderr {err:?}", bin.agent);
         }
     }
 }
