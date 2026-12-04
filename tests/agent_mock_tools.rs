@@ -41,6 +41,22 @@ impl MockTool {
         Self::new(name, move |_| Err(Error::other(msg)))
     }
 
+    /// 1 回目だけ `msg` で失敗し、2 回目以降は `ok` を呼ぶ（一時的な失敗）
+    fn flaky_once(
+        name: &str,
+        msg: &'static str,
+        ok: impl Fn(&JsonMap) -> Result<Value> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let seen = Arc::new(AtomicUsize::new(0));
+        Self::new(name, move |p| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(Error::other(msg))
+            } else {
+                ok(p)
+            }
+        })
+    }
+
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
@@ -93,6 +109,16 @@ fn assert_failed_state(agent: &dyn Subagent, code: Option<&str>) {
 // ---------------------------------------------------------------------------
 // ResearchAgent
 // ---------------------------------------------------------------------------
+
+/// retry を 2 回・1ms 間隔にする（テストを待たせない）
+fn fast_retry(mut c: subagent::SubagentConfig) -> subagent::SubagentConfig {
+    c.behavior.retry_policy = Some(RetryPolicy {
+        max_attempts: 2,
+        backoff: Backoff::Fixed,
+        initial_delay_ms: Some(1),
+    });
+    c
+}
 
 fn research_config() -> subagent::SubagentConfig {
     let mut c = ResearchAgent::default_config();
@@ -188,6 +214,10 @@ async fn research_requires_non_empty_string_query() {
 // CodeGenAgent
 // ---------------------------------------------------------------------------
 
+fn codegen_config() -> subagent::SubagentConfig {
+    fast_retry(CodeGenAgent::default_config())
+}
+
 #[tokio::test]
 async fn codegen_happy_path_creates_source_and_test() {
     let create = MockTool::new("file_create", |p| {
@@ -215,7 +245,7 @@ async fn codegen_happy_path_creates_source_and_test() {
 async fn codegen_failure_records_failed() {
     let create = MockTool::failing("file_create", "disk full");
     let agent = CodeGenAgent::with_tools(
-        CodeGenAgent::default_config(),
+        codegen_config(),
         replace(CodeGenAgent::default_tools(None), create.clone()),
     );
 
@@ -225,13 +255,41 @@ async fn codegen_failure_records_failed() {
         .unwrap_err();
 
     assert!(e.to_string().contains("disk full"), "{e}");
-    assert_eq!(create.calls(), 1); // CodeGen は retry しない
+    assert_eq!(create.calls(), 2); // retry_policy.max_attempts（1 本目で諦める）
     assert_failed_state(&agent, Some("CODEGEN_ERROR"));
+}
+
+#[tokio::test]
+async fn codegen_retries_transient_file_create_failure() {
+    let create = MockTool::flaky_once("file_create", "disk busy", |p| {
+        Ok(json!({ "path": p["path"], "created": true }))
+    });
+    let agent = CodeGenAgent::with_tools(
+        codegen_config(),
+        replace(CodeGenAgent::default_tools(None), create.clone()),
+    );
+
+    let res = agent
+        .execute(task("t2", "codegen", json!({ "specification": "hello" })))
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, TaskStatus::Completed);
+    assert_eq!(create.calls(), 3); // 2 ファイル + 1 回の retry
+    let result = res.result.unwrap();
+    assert_eq!(result["files"].as_array().unwrap().len(), 1);
+    assert_eq!(result["test_files"].as_array().unwrap().len(), 1);
+    assert_eq!(res.metrics.unwrap().tools_called, Some(2));
+    assert_eq!(agent.get_state().status, AgentStatus::Completed);
 }
 
 // ---------------------------------------------------------------------------
 // ReviewAgent
 // ---------------------------------------------------------------------------
+
+fn review_config() -> subagent::SubagentConfig {
+    fast_retry(ReviewAgent::default_config())
+}
 
 #[tokio::test]
 async fn review_happy_path_merges_view_and_lint() {
@@ -275,7 +333,7 @@ async fn review_failure_when_view_errors_skips_lint() {
     let view = MockTool::failing("view", "ENOENT");
     let lint = MockTool::new("bash_tool", |_| Ok(json!({ "issues": [] })));
     let agent = ReviewAgent::with_tools(
-        ReviewAgent::default_config(),
+        review_config(),
         replace(
             replace(ReviewAgent::default_tools(), view.clone()),
             lint.clone(),
@@ -292,15 +350,37 @@ async fn review_failure_when_view_errors_skips_lint() {
         .unwrap_err();
 
     assert!(e.to_string().contains("ENOENT"), "{e}");
+    assert_eq!(view.calls(), 2); // retry_policy.max_attempts
     assert_eq!(lint.calls(), 0);
     assert_failed_state(&agent, Some("REVIEW_ERROR"));
+}
+
+#[tokio::test]
+async fn review_retries_transient_view_failure() {
+    let view = MockTool::flaky_once("view", "EAGAIN", |_| {
+        Ok(json!({ "content": "// ok\nconst a = 1;" }))
+    });
+    let agent = ReviewAgent::with_tools(
+        review_config(),
+        replace(ReviewAgent::default_tools(), view.clone()),
+    );
+
+    let res = agent
+        .execute(task("t4", "review", json!({ "source_path": "src/a.ts" })))
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, TaskStatus::Completed);
+    assert_eq!(view.calls(), 2);
+    assert_eq!(res.metrics.unwrap().tools_called, Some(1));
+    assert!(res.result.unwrap()["score"].is_number());
 }
 
 #[tokio::test]
 async fn review_lint_error_is_optional() {
     let lint = MockTool::failing("bash_tool", "lint boom");
     let agent = ReviewAgent::with_tools(
-        ReviewAgent::default_config(),
+        review_config(),
         replace(ReviewAgent::default_tools(), lint.clone()),
     );
 
@@ -313,7 +393,7 @@ async fn review_lint_error_is_optional() {
         .await
         .unwrap();
 
-    assert_eq!(lint.calls(), 1);
+    assert_eq!(lint.calls(), 1); // lint（bash_tool）は retry しない
     assert_eq!(res.status, TaskStatus::Completed);
     assert_eq!(res.result.unwrap()["issues"], json!([]));
 }
@@ -321,6 +401,10 @@ async fn review_lint_error_is_optional() {
 // ---------------------------------------------------------------------------
 // DocumentAgent
 // ---------------------------------------------------------------------------
+
+fn document_config() -> subagent::SubagentConfig {
+    fast_retry(DocumentAgent::default_config())
+}
 
 #[tokio::test]
 async fn document_happy_path_returns_created_path() {
@@ -353,7 +437,7 @@ async fn document_happy_path_returns_created_path() {
 async fn document_failure_records_failed() {
     let create = MockTool::failing("file_create", "EACCES");
     let agent = DocumentAgent::with_tools(
-        DocumentAgent::default_config(),
+        document_config(),
         replace(DocumentAgent::default_tools(None), create.clone()),
     );
 
@@ -367,7 +451,33 @@ async fn document_failure_records_failed() {
         .unwrap_err();
 
     assert!(e.to_string().contains("EACCES"), "{e}");
+    assert_eq!(create.calls(), 2); // retry_policy.max_attempts
     assert_failed_state(&agent, Some("DOCUMENT_ERROR"));
+}
+
+#[tokio::test]
+async fn document_retries_transient_file_create_failure() {
+    let create = MockTool::flaky_once("file_create", "EBUSY", |_| {
+        Ok(json!({ "path": "/tmp/doc.md", "created": true }))
+    });
+    let agent = DocumentAgent::with_tools(
+        document_config(),
+        replace(DocumentAgent::default_tools(None), create.clone()),
+    );
+
+    let res = agent
+        .execute(task(
+            "t3",
+            "document",
+            json!({ "content": "# Title", "format": "markdown" }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, TaskStatus::Completed);
+    assert_eq!(create.calls(), 2);
+    assert_eq!(res.result.unwrap()["document_path"], "/tmp/doc.md");
+    assert_eq!(agent.get_state().status, AgentStatus::Completed);
 }
 
 #[test]

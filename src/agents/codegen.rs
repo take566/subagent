@@ -481,7 +481,9 @@ impl Subagent for CodeGenAgent {
                 let mut p = JsonMap::new();
                 p.insert("path".into(), json!(path));
                 p.insert("content".into(), json!(content));
-                base.call_tool("file_create", p)
+                // 同じ内容で上書きするだけなので、やり直しても結果は変わらない
+                self.retry_manager
+                    .execute_with_retry(move || base.call_tool("file_create", p.clone()))
             };
 
             // 2. ファイル作成

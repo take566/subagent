@@ -685,7 +685,10 @@ impl Subagent for ReviewAgent {
                 let mut p = JsonMap::new();
                 p.insert("path".into(), json!(path));
                 tools_called += 1;
-                let info = base.call_tool("view", p).await?;
+                let info = self
+                    .retry_manager
+                    .execute_with_retry(|| base.call_tool("view", p.clone()))
+                    .await?;
                 info.get("content")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
@@ -719,6 +722,7 @@ impl Subagent for ReviewAgent {
                     p.insert("cwd".into(), json!(cwd));
                 }
                 tools_called += 1;
+                // 任意のコマンドを実行するので retry しない（やり直すと副作用が重なりうる）
                 match base.call_tool("bash_tool", p).await {
                     Ok(r) => {
                         if let Some(Value::Array(issues)) = r.get("issues") {

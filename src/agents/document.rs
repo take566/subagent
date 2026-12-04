@@ -416,7 +416,10 @@ impl Subagent for DocumentAgent {
             let mut p = JsonMap::new();
             p.insert("path".into(), json!(path));
             p.insert("content".into(), json!(formatted));
-            let result = base.call_tool("file_create", p).await?;
+            let result = self
+                .retry_manager
+                .execute_with_retry(|| base.call_tool("file_create", p.clone()))
+                .await?;
             base.report_progress(&task.id, 0.9, "ファイル作成完了");
 
             Ok((
