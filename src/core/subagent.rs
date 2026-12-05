@@ -21,6 +21,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::broadcast;
 
+tokio::task_local! {
+    /// [`AgentBase::run_task`] で実行中のタスクの task_id / correlation_id。
+    /// 同じエージェントで複数タスクが並行して動いてもタスクごとに分かれる（take566/subagent#69）。
+    static CURRENT_LOG_CONTEXT: LogContext;
+}
+
 /// Subagent が発行するイベント（TS の `progress` / `status_changed`）
 #[derive(Debug, Clone, PartialEq)]
 pub enum SubagentEvent {
@@ -114,9 +120,8 @@ impl AgentBase {
     ///
     /// ログには [`Self::task_logger`] で task_id / correlation_id / status / duration を付ける。
     ///
-    /// 既知の制限: task_id は `current_task` から取るので、同じエージェントで複数タスクが
-    /// 並行して動くと、別タスクの task_id / correlation_id が載ることがある（TS 版も同じ。
-    /// take566/subagent#69）。
+    /// [`Self::run_task`] の中から呼べば、同じエージェントで複数タスクが並行して動いても
+    /// 呼び出し元のタスクの task_id / correlation_id が載る（take566/subagent#69）。
     pub async fn call_tool(&self, name: &str, params: JsonMap) -> Result<Value> {
         let tool = self
             .tools
@@ -159,10 +164,13 @@ impl AgentBase {
 
     /// 実行中タスクの task_id / correlation_id を載せたロガー（TS の `taskLogger()`）
     ///
-    /// `current_task` はエージェントに 1 つしかないため、並列実行中は最後に始まったタスクの
-    /// 値になる（take566/subagent#69）。task_id が分かっている箇所は `report_progress` のように
-    /// 明示的に渡す方が正確。
+    /// [`Self::run_task`] の中では、そのタスクの値を task-local から取る。並列実行中でも
+    /// 別タスクの値は載らない（take566/subagent#69）。`run_task` の外（`invoke_tool` や
+    /// 直接の呼び出し）では `current_task` の値を使い、無ければ task_id を付けない。
     pub fn task_logger(&self) -> Logger {
+        if let Ok(ctx) = CURRENT_LOG_CONTEXT.try_with(|c| c.clone()) {
+            return self.logger.child(ctx);
+        }
         match &lock(&self.state).current_task {
             Some(task) => self.logger.child(LogContext::task(
                 task.id.clone(),
@@ -303,7 +311,8 @@ impl AgentBase {
             task_id: &task.id,
             armed: true,
         };
-        let outcome = body().await;
+        let ctx = LogContext::task(task.id.clone(), task.correlation_id().map(str::to_string));
+        let outcome = CURRENT_LOG_CONTEXT.scope(ctx, body()).await;
         guard.armed = false;
         let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -564,6 +573,79 @@ mod tests {
         let es = entries(&sink);
         assert!(es.iter().all(|e| e.get("task_id").is_none()), "{es:?}");
         assert_eq!(es[1]["status"], "completed");
+    }
+
+    /// take566/subagent#69: 同じエージェントで並行して動くタスクのツールログに、
+    /// 別タスクの task_id / correlation_id が載らない
+    #[tokio::test]
+    async fn concurrent_run_task_tool_logs_carry_own_task_context() {
+        use tokio::sync::oneshot;
+
+        let (b, sink) = logging_base();
+        let b = &b;
+        let handler = ErrorHandler::new(Default::default(), Logger::new("test"));
+        let t1 = task_with_correlation("t1", Some("c1"));
+        let t2 = task_with_correlation("t2", Some("c2"));
+        let (t1_started_tx, t1_started_rx) = oneshot::channel::<()>();
+        let (t2_started_tx, t2_started_rx) = oneshot::channel::<()>();
+        let (t1_done_tx, t1_done_rx) = oneshot::channel::<()>();
+
+        // t1 開始 → t2 開始（current_task が t2 になる）→ t1 がツールを呼ぶ
+        // → t1 完了（current_task が None になる）→ t2 がツールを呼ぶ
+        let (r1, r2) = tokio::join!(
+            b.run_task(&t1, &handler, "E", || async move {
+                t1_started_tx.send(()).unwrap();
+                t2_started_rx.await.unwrap();
+                let mut p = JsonMap::new();
+                p.insert("from".into(), json!("t1"));
+                b.call_tool("echo", p.clone()).await.unwrap();
+                b.call_tool("broken", p).await.unwrap_err();
+                t1_done_tx.send(()).unwrap();
+                Ok::<_, Error>((json!({}), 1.0, 2))
+            }),
+            b.run_task(&t2, &handler, "E", || async move {
+                t1_started_rx.await.unwrap();
+                t2_started_tx.send(()).unwrap();
+                t1_done_rx.await.unwrap();
+                let mut p = JsonMap::new();
+                p.insert("from".into(), json!("t2"));
+                b.call_tool("echo", p.clone()).await.unwrap();
+                b.call_tool("broken", p).await.unwrap_err();
+                Ok::<_, Error>((json!({}), 1.0, 2))
+            }),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let es = entries(&sink);
+        let tool_logs: Vec<&Value> = es
+            .iter()
+            .filter(|e| {
+                let m = e["message"].as_str().unwrap();
+                m.starts_with("Calling tool") || m.starts_with("Tool ")
+            })
+            .collect();
+        assert_eq!(tool_logs.len(), 8, "{es:?}");
+        let mut calls = vec![];
+        for e in &tool_logs {
+            let m = e["message"].as_str().unwrap();
+            if m.starts_with("Calling tool") {
+                calls.push(e["data"]["params"]["from"].as_str().unwrap());
+            }
+        }
+        assert_eq!(calls, ["t1", "t1", "t2", "t2"], "{es:?}");
+        // 1 回の呼び出しは「Calling tool」と「completed / failed」の 2 行
+        for (pair, from) in tool_logs.chunks(2).zip(calls) {
+            let corr = if from == "t1" { "c1" } else { "c2" };
+            for e in pair {
+                assert_eq!(e["task_id"], from, "{e:?}");
+                assert_eq!(e["correlation_id"], corr, "{e:?}");
+            }
+        }
+        assert_eq!(tool_logs[3]["message"], "Tool broken failed");
+        assert_eq!(tool_logs[3]["status"], "failed");
+        assert_eq!(tool_logs[7]["message"], "Tool broken failed");
+        assert_eq!(tool_logs[7]["status"], "failed");
     }
 
     #[test]
