@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### 修正
+- 同じエージェントで複数タスクが並行して動くと、ツール呼び出しのログ（`Calling tool: ...` / `Tool ... completed` / `Tool ... failed`）に別タスクの `task_id` / `correlation_id` が載ることがあった。`run_task` の中ではタスクごとの task-local から取るようにした。`run_task` の外（`invoke_tool` など）では従来どおり `current_task` の値を使う（#69）
+
 ## [3.0.0] - 2026-11-29
 
 `file_create` の結果の path を workspace からの相対パスにした破壊的変更を含む release。
@@ -166,7 +169,6 @@ Phase 1〜3（エージェントを Claude につなぐ）と Phase 4（release 
 
 ### 既知の制限
 - `validate_value` / `is_message` は TS と同じ範囲しか見ないので、検証は通っても Rust の構造体に合わず `deserialize` だけ失敗するメッセージがある（例: task_request の `status: "bogus"`、`metadata.priority: "bogus"`）
-- ツール呼び出しのログの `task_id` / `correlation_id` はエージェントの `current_task` から取るため、同じエージェントで複数タスクが並行して動くと別タスクの値が載ることがある（TS 版も同じ。#69）
 
 ## [1.0.0] - 2025-12-30
 
