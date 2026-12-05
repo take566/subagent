@@ -563,8 +563,9 @@ fn exit_config_error(label: &str, error: &dyn std::fmt::Display) -> ! {
 
 /// エージェントを MCP サーバーとして起動する（バイナリのエントリーポイント用）。
 ///
-/// `AGENT_ID` を `config` に反映し、LLM の client（[`llm::client_from_env`]、process で 1 つ）と
-/// 設定（[`AgentLlmSettings::from_env`]）を読んでから `build` でエージェントを作る。
+/// `AGENT_ID` を `config` に反映し、LLM の client（[`llm::client_from_env`]、process で 1 つ。
+/// 1 日の使用量の file 名には反映後の agent id を使う）と設定（[`AgentLlmSettings::from_env`]）を
+/// 読んでから `build` でエージェントを作る。
 /// 設定が不正（不明な `SUBAGENT_LLM_BACKEND`、`replay` feature 無しの `replay`、不正な
 /// effort / token 予算など）なら起動せずに exit code 2 で終わる。
 pub async fn run_stdio<A, F>(config: SubagentConfig, kind: AgentKind, build: F, label: &str)
@@ -575,7 +576,7 @@ where
     let env = McpEnv::from_env().unwrap_or_else(|e| exit_config_error(label, &e));
     let mut config = config;
     env.apply_to(&mut config);
-    let client = llm::client_from_env().unwrap_or_else(|e| exit_config_error(label, &e));
+    let client = llm::client_from_env(&config.id).unwrap_or_else(|e| exit_config_error(label, &e));
     let settings =
         AgentLlmSettings::from_env(kind).unwrap_or_else(|e| exit_config_error(label, &e));
     let agent: Arc<dyn Subagent> = Arc::new(build(config, client, settings));

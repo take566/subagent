@@ -1,5 +1,6 @@
 //! LLM の設定（鍵・接続・上限）と 1 タスクの token 予算
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -9,8 +10,10 @@ use super::client::{BudgetScope, LlmError};
 pub const API_KEY_ENV: &str = "SUBAGENT_ANTHROPIC_API_KEY";
 /// 上が無い時に読む鍵の env
 pub const FALLBACK_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
-/// process 単位の 1 日の token 上限の env
+/// 1 日の token 上限の env（[`STATE_DIR_ENV`] が無ければ process 単位）
 pub const MAX_TOKENS_PER_DAY_ENV: &str = "SUBAGENT_MAX_TOKENS_PER_DAY";
+/// 1 日の使用量を保存する dir の env（process をまたいで共有する）
+pub const STATE_DIR_ENV: &str = "SUBAGENT_STATE_DIR";
 /// 1 日の token 上限の既定値
 pub const DEFAULT_MAX_TOKENS_PER_DAY: u64 = 2_000_000;
 /// API の base URL
@@ -62,8 +65,12 @@ pub struct LlmConfig {
     /// 大きな `max_tokens` を許すための値。deadline 付きで呼ぶ時
     /// （[`super::LlmClient::create_message_until`]）は残り時間までに縮める。
     pub request_timeout: Duration,
-    /// process 単位の 1 日の token 上限
+    /// 1 日の token 上限（`state_dir` が None なら process 単位）
     pub max_tokens_per_day: u64,
+    /// 1 日の使用量を process をまたいで共有する dir。None なら process 内だけで数える
+    pub state_dir: Option<PathBuf>,
+    /// usage file 名に使う id（agent id）
+    pub usage_id: String,
 }
 
 impl LlmConfig {
@@ -80,6 +87,8 @@ impl LlmConfig {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(600),
             max_tokens_per_day: DEFAULT_MAX_TOKENS_PER_DAY,
+            state_dir: None,
+            usage_id: "default".to_string(),
         }
     }
 
@@ -102,6 +111,7 @@ impl LlmConfig {
                 ))
             })?;
         }
+        config.state_dir = non_empty(STATE_DIR_ENV).map(|v| PathBuf::from(v.trim()));
         Ok(Some(config))
     }
 }

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### 破壊的変更
+- `llm::client_from_env` / `llm::shared_from_env` は agent id（`&str`、usage file 名に使う）を引数に取る。`run_stdio` は `AGENT_ID` を反映した後の id を渡す
+- `LlmConfig` に `state_dir`（`Option<PathBuf>`）と `usage_id`（`String`、既定 `default`）を足した
+
+### 1 日の token 上限の永続化
+- `SUBAGENT_STATE_DIR` を設定すると、`SUBAGENT_MAX_TOKENS_PER_DAY` の使用量（使用量 + 送信中の予約）を `<dir>/usage-<agent id>-<UTC 日付>` に保存し、再起動や同じ agent id の別 process と共有する。読み書きは排他 lock（Unix は flock、Windows は LockFileEx。std の `File::lock`）の中で行い、tmp に書いてから rename で置き換える。日付が変わると新しい file で 0 から数える。未設定なら従来どおり process ごと
+- state を読めない・書けない時（dir を作れない、中身が数字でない、I/O エラー）は送らずにエラーにする（fail closed）。精算で書けない時は予約した見積もりを数えたまま stderr に出す。精算の前に落ちた process の見積もりも数えたまま残る
+- `SUBAGENT_STATE_DIR` がある時、agent id が ASCII の英数字・`-`・`_` 以外を含むか空なら起動しない（exit code 2）
+- 古い日付の file は消さない。web_search / web_fetch の server tool の使用量は数えない（別 issue）
+
 ## [3.0.0] - 2026-11-29
 
 `file_create` の結果の path を workspace からの相対パスにした破壊的変更を含む release。

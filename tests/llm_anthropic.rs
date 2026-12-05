@@ -544,6 +544,55 @@ async fn reservations_block_parallel_calls_from_overshooting() {
 }
 
 #[tokio::test]
+async fn persistent_daily_cap_is_shared_by_clients_with_the_same_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body(80, 40)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = config(&server);
+    cfg.max_tokens_per_day = 100;
+    cfg.state_dir = Some(tmp.path().to_path_buf());
+    cfg.usage_id = "research-001".into();
+    client(cfg.clone())
+        .await
+        .create_message(&request())
+        .await
+        .unwrap();
+    // 作り直した client（= 再起動・別 process）も同じ使用量を見る
+    let c = client(cfg).await;
+    assert_eq!(c.daily_used(), 120);
+    match c.create_message(&request()).await.unwrap_err() {
+        LlmError::BudgetExceeded { scope, used, .. } => {
+            assert_eq!(scope, BudgetScope::Daily);
+            assert_eq!(used, 120);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unusable_state_dir_fails_closed_without_sending() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body(3, 4)))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut cfg = config(&server);
+    cfg.state_dir = Some(file.path().to_path_buf());
+    let c = client(cfg).await;
+    match c.create_message(&request()).await.unwrap_err() {
+        LlmError::Other(msg) => assert!(msg.contains("daily usage state is unavailable"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(count(&server).await, 0);
+}
+
+#[tokio::test]
 async fn garbage_200_is_counted_as_possibly_billed() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -621,6 +670,40 @@ fn config_from_lookup_prefers_subagent_key_and_reads_daily_cap() {
             ("SUBAGENT_MAX_TOKENS_PER_DAY", "lots")
         ]))
         .is_err()
+    );
+}
+
+#[test]
+fn config_from_lookup_reads_state_dir() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    };
+    let c = LlmConfig::from_lookup(env(&[("ANTHROPIC_API_KEY", "k")]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.state_dir, None);
+    assert_eq!(c.usage_id, "default");
+    let c = LlmConfig::from_lookup(env(&[
+        ("ANTHROPIC_API_KEY", "k"),
+        ("SUBAGENT_STATE_DIR", "  "),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(c.state_dir, None);
+    let c = LlmConfig::from_lookup(env(&[
+        ("ANTHROPIC_API_KEY", "k"),
+        ("SUBAGENT_STATE_DIR", " /var/lib/subagent "),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        c.state_dir,
+        Some(std::path::PathBuf::from("/var/lib/subagent"))
     );
 }
 

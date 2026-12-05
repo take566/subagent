@@ -179,7 +179,8 @@ Linux / macOS では `chmod +x <file>` が要ります。
 | `SUBAGENT_ROOTS` | ファイルを扱う workspace の root（codegen / review / document） |
 | `SUBAGENT_MCP_MODE` | `hermes`（既定、typed tool だけ）/ `full` |
 | `SUBAGENT_DEADLINE_SECS` | tools/call の打ち切り（既定 540 秒） |
-| `SUBAGENT_MAX_TOKENS_PER_DAY` | server process ごとの 1 日の token 上限 |
+| `SUBAGENT_MAX_TOKENS_PER_DAY` | 1 日の token 上限（`SUBAGENT_STATE_DIR` が無ければ server process ごと） |
+| `SUBAGENT_STATE_DIR` | 1 日の token 使用量を保存する dir（再起動や同じ agent id の別 process と共有する） |
 | `SUBAGENT_[<AGENT>_]MODEL` / `_EFFORT` / `_TOKEN_BUDGET` | model・effort・呼び出しごとの token 予算（`<AGENT>` は `RESEARCH` など） |
 | `SUBAGENT_LLM_BACKEND` | 空か `anthropic`（release binary では `replay` は使えません） |
 | `SUBAGENT_CODEGEN_ALLOWED_COMMANDS` / `SUBAGENT_COMMAND_TIMEOUT_SECS` | 実行を許す program と timeout（既定は実行しない） |
@@ -263,7 +264,8 @@ Claude（既定 `claude-opus-5-5`、往復 25 回まで、1 タスクの token �
 | `SUBAGENT_MCP_MODE` | `hermes`（既定）か `full`。上を参照。`full` 以外は `hermes` |
 | `SUBAGENT_DEADLINE_SECS` | 1 回の tools/call の deadline（秒、既定 540）。1〜86400 の整数でなければ（`abc`・`300s`・`0` など）起動しません（exit code 2）。エージェントの `behavior.timeout` を設定した場合は短い方 |
 | `SUBAGENT_ANTHROPIC_API_KEY`（無ければ `ANTHROPIC_API_KEY`） | Claude API の鍵。無ければ LLM は未設定（通信しない）。値はログ・エラーに出しません |
-| `SUBAGENT_MAX_TOKENS_PER_DAY` | 1 日（UTC）の token 上限（既定 2000000）。**server process ごと**の上限です（4 つの server はそれぞれ別に数えます。全体を抑えるには server ごとに設定します） |
+| `SUBAGENT_MAX_TOKENS_PER_DAY` | 1 日（UTC）の token 上限（既定 2000000）。`SUBAGENT_STATE_DIR` を設定すると `usage-<agent id>-<UTC 日付>` に排他 lock 付きで保存し、再起動や同じ agent id の別 process と共有します（未設定なら従来どおり **server process ごと**で、再起動すると 0 から数えます）。agent id が違う server（4 つの server の既定の id）は別に数えます。全体を抑えるには server ごとに設定します。web_search / web_fetch の server tool の使用量は数えません |
+| `SUBAGENT_STATE_DIR` | 1 日の token 使用量を保存する dir（無ければ作る）。この dir の `usage-<agent id>-<YYYY-MM-DD>` に「使用量 + 送信中の予約」を保存します（`.lock` / `.tmp` も作ります。古い日付の file は消しません）。設定した時（鍵がある場合）は agent id が ASCII の英数字・`-`・`_` でなければ起動しません（exit code 2）。読めない・書けない時（dir を作れない、file の中身が数字でないなど）は Claude API に送らずエラーにします。精算の前に落ちた process の予約は課金された前提で数えたまま残ります |
 | `SUBAGENT_LLM_BACKEND` | 未設定・空・`anthropic` は Claude API。`replay` は `--features replay` で build した bin だけ（記録した応答を返すテスト用）。それ以外の値と、feature なしの bin の `replay` では起動しません（exit code 2） |
 | `SUBAGENT_LLM_REPLAY_FILE` | `replay` のときの記録ファイル（`MessageResponse` の JSON 配列。順に返す） |
 | `SUBAGENT_MODEL` / `SUBAGENT_<AGENT>_MODEL` | model（既定 `claude-opus-5-5`）。`<AGENT>` は `RESEARCH` / `CODEGEN` / `REVIEW` / `DOCUMENT` で、エージェント名付きが優先 |
