@@ -243,10 +243,11 @@ pub fn select_backend(lookup: impl Fn(&str) -> Option<String>) -> Result<LlmBack
     }
 }
 
-/// bin が使う process 共有の client（[`select_backend`] で選ぶ）
-pub fn client_from_env() -> Result<Arc<dyn LlmClient>, LlmError> {
+/// bin が使う process 共有の client（[`select_backend`] で選ぶ）。`usage_id` は agent id
+/// （`SUBAGENT_STATE_DIR` がある時の 1 日の使用量の file 名に使う）
+pub fn client_from_env(usage_id: &str) -> Result<Arc<dyn LlmClient>, LlmError> {
     match select_backend(|k| std::env::var(k).ok())? {
-        LlmBackend::Anthropic => super::shared_from_env(),
+        LlmBackend::Anthropic => super::shared_from_env(usage_id),
         #[cfg(feature = "replay")]
         LlmBackend::Replay { file } => Ok(Arc::new(super::ReplayLlm::from_file(file)?)),
         #[cfg(not(feature = "replay"))]
