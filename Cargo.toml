@@ -52,11 +52,18 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = "0.7.20"
 uuid = { version = "1.29.3", features = ["v4"] }
 
-# sandbox: open 済み handle の実 path（TOCTOU 対策）
+# sandbox: open 済み handle の実 path（TOCTOU 対策）、run_command の Job Object（timeout で tree ごと止める。
+# CreateJobObjectW は Win32_Security、JOBOBJECT_EXTENDED_LIMIT_INFORMATION は Win32_System_Threading が要る）
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
-# O_NOFOLLOW / O_NONBLOCK / fcntl（macOS は F_GETPATH も）
+# O_NOFOLLOW / O_NONBLOCK / fcntl / killpg（macOS は F_GETPATH も）
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 

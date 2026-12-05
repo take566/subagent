@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### sandbox
+- `run_command` の timeout で、直接の子だけでなく孫プロセス（`cargo` → `rustc`、`npm` → `node` など）も止める。Unix は子を新しい process group で起動して group に SIGKILL を送り、Windows は子を `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` の Job Object に入れて job ごと終了させる。timeout しなかった時に残ったプロセスは従来どおり止めない。README の既知の限界から該当の項目を消した
+
 ## [3.0.0] - 2026-11-29
 
 `file_create` の結果の path を workspace からの相対パスにした破壊的変更を含む release。
