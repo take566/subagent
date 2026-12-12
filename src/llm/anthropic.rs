@@ -8,9 +8,15 @@
 //!   400 / 401 / 402 / 403 / 404 / 413 と spend cap の 429 は retry しない。
 //! - 送った後の失敗（timeout・通信断・body の読み出し失敗・2xx の decode 失敗）は課金された前提で
 //!   retry せず、[`LlmError::PossiblyBilled`] として見積もりを 1 日の使用量に数える。
-//! - process 単位の 1 日の token 上限: permit を取った後、mutex の中で
+//! - 1 日の token 上限: permit を取った後、mutex の中で
 //!   `max_tokens + 入力の見積もり` を予約してから送り、応答の usage で精算する。
+//!   `state_dir` が None なら process の中だけで数える。Some なら `usage-<usage_id>-<UTC 日付>`
+//!   の file に「使用量 + 予約」を保存し、排他 lock（Unix は flock、Windows は LockFileEx）の中で
+//!   読み書きして、再起動や同じ id の別 process と共有する。読めない・書けない時は送らない。
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -40,15 +46,80 @@ struct DayState {
     reserved: u64,
 }
 
-/// process 単位の 1 日の token 使用量（UTC の日付で区切る）
+/// 1 日の使用量の file（`dir/usage-<id>-<YYYY-MM-DD>`）。中身は「使用量 + 予約」の 10 進数 1 つ
+#[derive(Debug)]
+struct UsageStore {
+    dir: PathBuf,
+    id: String,
+}
+
+impl UsageStore {
+    fn path(&self, date: NaiveDate, suffix: &str) -> PathBuf {
+        self.dir.join(format!("usage-{}-{date}{suffix}", self.id))
+    }
+
+    /// `date` の file を排他 lock の中で読み、`f` が返した値（Some なら）を書く。
+    /// file が無ければ 0。中身が読めなければエラー
+    fn update<T>(&self, date: NaiveDate, f: impl FnOnce(u64) -> (T, Option<u64>)) -> io::Result<T> {
+        std::fs::create_dir_all(&self.dir)?;
+        // lock は data とは別の file に掛ける（data は rename で置き換えるので）
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path(date, ".lock"))?;
+        lock.lock()?;
+        let data = self.path(date, "");
+        let committed = match std::fs::read_to_string(&data) {
+            Ok(s) => s.trim().parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "usage file is not a non-negative integer",
+                )
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        let (out, next) = f(committed);
+        if let Some(next) = next {
+            // tmp に書いてから rename する（途中で落ちても切れた file を残さない）
+            let tmp = self.path(date, ".tmp");
+            let mut file = File::create(&tmp)?;
+            file.write_all(next.to_string().as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &data)?;
+        }
+        // 書いた後なので unlock の失敗は無視する（file を閉じれば外れる。エラーで抜けた時も同じ）
+        let _ = lock.unlock();
+        Ok(out)
+    }
+
+    /// 読めない・書けない時のエラー（送らない）
+    fn unavailable(&self, date: NaiveDate, e: &io::Error) -> LlmError {
+        LlmError::Other(format!(
+            "daily usage state is unavailable ({}): {e}",
+            self.path(date, "").display()
+        ))
+    }
+}
+
+/// 1 日の token 使用量（UTC の日付で区切る）。`store` が None なら process 単位
 #[derive(Debug)]
 struct DailyUsage {
     limit: u64,
+    /// process 内の状態。`store` がある時は file 操作を直列にするためだけに lock する
     state: Mutex<DayState>,
+    store: Option<UsageStore>,
 }
 
 impl DailyUsage {
+    #[cfg(test)]
     fn new(limit: u64) -> Self {
+        Self::with_store(limit, None)
+    }
+
+    fn with_store(limit: u64, store: Option<UsageStore>) -> Self {
         Self {
             limit,
             state: Mutex::new(DayState {
@@ -56,11 +127,16 @@ impl DailyUsage {
                 used: 0,
                 reserved: 0,
             }),
+            store,
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, DayState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn with_today<T>(&self, f: impl FnOnce(&mut DayState) -> T) -> T {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock_state();
         let today = Utc::now().date_naive();
         if state.date != today {
             *state = DayState {
@@ -74,41 +150,96 @@ impl DailyUsage {
 
     /// 使用量と予約の合計が上限に達していなければ `estimate` を予約する
     fn reserve(&self, estimate: u64) -> Result<Reservation<'_>, LlmError> {
+        self.reserve_on(Utc::now().date_naive(), estimate)
+    }
+
+    /// `date` は file に保存する時だけ使う（process 内だけの時は今日）
+    fn reserve_on(&self, date: NaiveDate, estimate: u64) -> Result<Reservation<'_>, LlmError> {
         let limit = self.limit;
-        self.with_today(|s| {
-            let committed = s.used.saturating_add(s.reserved);
+        let check = |committed: u64| {
             if committed >= limit {
-                return Err(LlmError::BudgetExceeded {
+                Err(LlmError::BudgetExceeded {
                     scope: BudgetScope::Daily,
                     used: committed,
                     limit,
-                });
+                })
+            } else {
+                Ok(())
             }
-            s.reserved = s.reserved.saturating_add(estimate);
-            Ok(())
-        })?;
+        };
+        match &self.store {
+            None => self.with_today(|s| {
+                check(s.used.saturating_add(s.reserved))?;
+                s.reserved = s.reserved.saturating_add(estimate);
+                Ok::<(), LlmError>(())
+            })?,
+            Some(store) => {
+                let _guard = self.lock_state();
+                store
+                    .update(date, |committed| {
+                        let checked = check(committed);
+                        let next = checked
+                            .is_ok()
+                            .then_some(committed.saturating_add(estimate));
+                        (checked, next)
+                    })
+                    .map_err(|e| store.unavailable(date, &e))??;
+            }
+        }
         Ok(Reservation {
             daily: self,
+            date,
             estimate,
             settled: false,
         })
     }
 
-    fn settle(&self, estimate: u64, actual: u64) {
-        self.with_today(|s| {
-            s.reserved = s.reserved.saturating_sub(estimate);
-            s.used = s.used.saturating_add(actual);
+    /// 予約を精算する。file に保存する時は予約した日の file に書く。書けなければ見積もりを
+    /// 数えたまま（多めに数える側）にして stderr に出す（drop からも呼ぶのでエラーを返せない）。
+    /// 精算の前に落ちた process の見積もりも数えたまま残る（drop と同じく課金された前提）
+    fn settle(&self, date: NaiveDate, estimate: u64, actual: u64) {
+        let Some(store) = &self.store else {
+            self.with_today(|s| {
+                s.reserved = s.reserved.saturating_sub(estimate);
+                s.used = s.used.saturating_add(actual);
+            });
+            return;
+        };
+        let _guard = self.lock_state();
+        let settled = store.update(date, |committed| {
+            let next = committed.saturating_sub(estimate).saturating_add(actual);
+            ((), Some(next))
         });
+        if let Err(e) = settled {
+            eprintln!(
+                "{}; the reserved estimate ({estimate} tokens) stays counted",
+                store.unavailable(date, &e)
+            );
+        }
     }
 
+    /// 今日使った token 数。file に保存する時は予約中の分も含み、読めなければ `u64::MAX`
+    /// （送れない状態。0 にすると余裕があるように見えるので）
     fn used(&self) -> u64 {
-        self.with_today(|s| s.used)
+        self.used_on(Utc::now().date_naive())
+    }
+
+    fn used_on(&self, date: NaiveDate) -> u64 {
+        let Some(store) = &self.store else {
+            return self.with_today(|s| s.used);
+        };
+        let _guard = self.lock_state();
+        store
+            .update(date, |committed| (committed, None))
+            .unwrap_or(u64::MAX)
     }
 }
 
 /// 1 回の送信の予約。精算せずに drop された（future が途中で捨てられた）時は課金された前提で数える
 struct Reservation<'a> {
     daily: &'a DailyUsage,
+    /// 予約した日（file に保存する時は同じ日の file で精算する）
+    date: NaiveDate,
     estimate: u64,
     settled: bool,
 }
@@ -116,7 +247,7 @@ struct Reservation<'a> {
 impl Reservation<'_> {
     fn settle(mut self, actual: u64) {
         self.settled = true;
-        self.daily.settle(self.estimate, actual);
+        self.daily.settle(self.date, self.estimate, actual);
     }
 
     /// 送った後に失敗した: 見積もりを数え、PossiblyBilled を返す
@@ -133,7 +264,7 @@ impl Reservation<'_> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            self.daily.settle(self.estimate, self.estimate);
+            self.daily.settle(self.date, self.estimate, self.estimate);
         }
     }
 }
@@ -179,6 +310,27 @@ impl AnthropicClient {
                 "max_concurrency must be at least 1".into(),
             ));
         }
+        let store = match &config.state_dir {
+            None => None,
+            Some(dir) => {
+                let id = &config.usage_id;
+                if id.is_empty()
+                    || !id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err(LlmError::InvalidConfig(
+                        "usage id (agent id) must be non-empty ASCII letters, digits, '-' or '_' \
+                         when the state dir is set"
+                            .into(),
+                    ));
+                }
+                Some(UsageStore {
+                    dir: dir.clone(),
+                    id: id.clone(),
+                })
+            }
+        };
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
@@ -187,12 +339,13 @@ impl AnthropicClient {
         Ok(Arc::new(Self {
             http,
             permits: Semaphore::new(config.max_concurrency),
-            daily: DailyUsage::new(config.max_tokens_per_day),
+            daily: DailyUsage::with_store(config.max_tokens_per_day, store),
             config,
         }))
     }
 
-    /// 今日（UTC）使った token 数（課金された可能性がある分の見積もりを含む）
+    /// 今日（UTC）使った token 数（課金された可能性がある分の見積もりを含む）。
+    /// `state_dir` がある時は file の値（予約中の分を含む。読めなければ `u64::MAX`）
     pub fn daily_used(&self) -> u64 {
         self.daily.used()
     }
@@ -461,14 +614,19 @@ impl LlmClient for AnthropicClient {
 
 /// env から作る process 共有の client（bin だけが呼ぶ）
 ///
-/// 鍵が無ければ [`UnconfiguredLlm`]。一度作った client は process の中で使い回す。
-pub fn shared_from_env() -> Result<Arc<dyn LlmClient>, LlmError> {
+/// 鍵が無ければ [`UnconfiguredLlm`]。一度作った client は process の中で使い回す
+/// （`usage_id` は最初の呼び出しの値だけを使う）。`usage_id` は agent id で、`SUBAGENT_STATE_DIR`
+/// がある時の usage file 名に入る。
+pub fn shared_from_env(usage_id: &str) -> Result<Arc<dyn LlmClient>, LlmError> {
     static SHARED: OnceLock<Arc<dyn LlmClient>> = OnceLock::new();
     if let Some(client) = SHARED.get() {
         return Ok(client.clone());
     }
     let client: Arc<dyn LlmClient> = match LlmConfig::from_env()? {
-        Some(config) => AnthropicClient::new(config)?,
+        Some(mut config) => {
+            config.usage_id = usage_id.to_string();
+            AnthropicClient::new(config)?
+        }
         None => Arc::new(UnconfiguredLlm),
     };
     Ok(SHARED.get_or_init(|| client).clone())
@@ -513,5 +671,142 @@ mod tests {
         assert_eq!(daily.used(), 70);
         daily.reserve(30).unwrap().settle(5);
         assert_eq!(daily.used(), 75);
+    }
+
+    fn persistent(limit: u64, dir: &std::path::Path) -> DailyUsage {
+        DailyUsage::with_store(
+            limit,
+            Some(UsageStore {
+                dir: dir.to_path_buf(),
+                id: "research-001".into(),
+            }),
+        )
+    }
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn persistent_usage_survives_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = persistent(1000, tmp.path());
+        first.reserve_on(day(5), 100).unwrap().settle(40);
+        drop(first.reserve_on(day(5), 7).unwrap());
+        assert_eq!(first.used_on(day(5)), 47);
+        drop(first);
+        // 作り直しても（= 再起動）0 に戻らない
+        let second = persistent(1000, tmp.path());
+        assert_eq!(second.used_on(day(5)), 47);
+        second.reserve_on(day(5), 10).unwrap().settle(3);
+        assert_eq!(second.used_on(day(5)), 50);
+        let raw =
+            std::fs::read_to_string(tmp.path().join("usage-research-001-2026-12-05")).unwrap();
+        assert_eq!(raw, "50");
+    }
+
+    #[test]
+    fn persistent_limit_is_shared_across_instances() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = persistent(100, tmp.path());
+        let b = persistent(100, tmp.path());
+        let held = a.reserve_on(day(5), 60).unwrap();
+        b.reserve_on(day(5), 50).unwrap().settle(50);
+        match b.reserve_on(day(5), 1) {
+            Err(LlmError::BudgetExceeded { scope, used, limit }) => {
+                assert_eq!((scope, used, limit), (BudgetScope::Daily, 110, 100));
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        held.settle(10);
+        assert_eq!(b.used_on(day(5)), 60);
+        b.reserve_on(day(5), 1).unwrap().settle(1);
+    }
+
+    #[test]
+    fn concurrent_instances_do_not_lose_updates() {
+        // instance ごとに file を開くので、別 process と同じく flock で直列になる
+        const THREADS: u64 = 8;
+        const ROUNDS: u64 = 50;
+        let tmp = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let daily = persistent(u64::MAX, tmp.path());
+                    for _ in 0..ROUNDS {
+                        daily.reserve_on(day(5), 10).unwrap().settle(3);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            persistent(u64::MAX, tmp.path()).used_on(day(5)),
+            THREADS * ROUNDS * 3
+        );
+    }
+
+    #[test]
+    fn date_change_starts_a_new_file_from_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daily = persistent(100, tmp.path());
+        let held = daily.reserve_on(day(5), 60).unwrap();
+        daily.reserve_on(day(5), 50).unwrap().settle(50);
+        assert!(daily.reserve_on(day(5), 1).is_err());
+        // 翌日は 0 から
+        assert_eq!(daily.used_on(day(6)), 0);
+        daily.reserve_on(day(6), 30).unwrap().settle(20);
+        // 前日の予約は前日の file で精算する
+        held.settle(10);
+        assert_eq!(daily.used_on(day(5)), 60);
+        assert_eq!(daily.used_on(day(6)), 20);
+    }
+
+    #[test]
+    fn unusable_state_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // dir の場所に普通の file がある（create_dir_all が失敗する）
+        let not_dir = tmp.path().join("state");
+        std::fs::write(&not_dir, "x").unwrap();
+        // 中身が壊れた usage file
+        let broken = tmp.path().join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join("usage-research-001-2026-12-05"), "garbage").unwrap();
+        // 空の usage file
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(empty.join("usage-research-001-2026-12-05"), "").unwrap();
+        for dir in [not_dir, broken, empty] {
+            let daily = persistent(1000, &dir);
+            match daily.reserve_on(day(5), 10) {
+                Err(LlmError::Other(msg)) => {
+                    assert!(msg.contains("daily usage state is unavailable"), "{msg}");
+                    assert!(msg.contains("usage-research-001-2026-12-05"), "{msg}");
+                }
+                Err(e) => panic!("{dir:?}: {e:?}"),
+                Ok(_) => panic!("{dir:?}: reserved"),
+            }
+            assert_eq!(daily.used_on(day(5)), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn usage_id_is_validated_only_with_a_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = LlmConfig::new("k");
+        config.usage_id = "../x".into();
+        AnthropicClient::new(config.clone()).unwrap();
+        config.state_dir = Some(tmp.path().to_path_buf());
+        for bad in ["../x", "", "a b", "a/b", "é"] {
+            config.usage_id = bad.into();
+            assert!(
+                matches!(
+                    AnthropicClient::new(config.clone()),
+                    Err(LlmError::InvalidConfig(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        config.usage_id = "research-001_A".into();
+        AnthropicClient::new(config).unwrap();
     }
 }

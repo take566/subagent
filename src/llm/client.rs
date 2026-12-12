@@ -82,7 +82,7 @@ impl LlmError {
 pub enum BudgetScope {
     /// 1 タスクの予算
     Task,
-    /// process 単位の 1 日上限
+    /// 1 日上限（`SUBAGENT_STATE_DIR` が無ければ process 単位）
     Daily,
 }
 
