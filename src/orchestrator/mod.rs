@@ -225,6 +225,9 @@ impl Orchestrator {
     /// started / finished / failed を出す（#61）。`self.logger` は文脈を持たないので、
     /// `child` が `None` を親から引き継いでも、correlation_id の無いタスクに
     /// 別タスクの値が載ることはない（TS の `undefined` で上書きするのと同じ結果）。
+    ///
+    /// 完了前に future が drop された（外側の timeout など）ときは、
+    /// active_tasks から外して WARN `Task cancelled` を status `cancelled` で出す（#71）。
     async fn execute_task(&self, task: Task) -> Result<TaskResult> {
         let id = task.id.clone();
         let log = self.logger.child(LogContext::task(
@@ -241,14 +244,20 @@ impl Orchestrator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), task.clone());
+        let mut guard = ActiveTaskGuard {
+            active_tasks: &self.active_tasks,
+            id: id.clone(),
+            log: &log,
+            started_at,
+            armed: true,
+        };
         let result = match self.select_subagent(&task) {
             Ok(agent) => agent.execute(task).await,
             Err(e) => Err(e),
         };
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+        // 完了したので cancelled は出さず、active_tasks から外すだけ
+        guard.armed = false;
+        drop(guard);
         let duration = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &result {
             Ok(r) => log.info_with(
@@ -366,6 +375,34 @@ impl Orchestrator {
             }
             // heartbeat にはレスポンス不要
             _ => None,
+        }
+    }
+}
+
+/// execute_task の future が完了前に drop されたときの後始末（#71）。
+/// drop 時は常に active_tasks から外し、`armed` のままなら cancelled を出す。
+struct ActiveTaskGuard<'a> {
+    active_tasks: &'a Mutex<HashMap<String, Task>>,
+    id: String,
+    log: &'a Logger,
+    started_at: Instant,
+    /// 完了まで進んだら false にして cancelled を出さない
+    armed: bool,
+}
+
+impl Drop for ActiveTaskGuard<'_> {
+    fn drop(&mut self) {
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+        if self.armed {
+            let duration = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.log.warn_with(
+                &format!("Task cancelled: {}", self.id),
+                None,
+                &LogFields::new("cancelled", duration),
+            );
         }
     }
 }
@@ -610,6 +647,15 @@ mod tests {
             let d = f["duration"].as_u64().unwrap();
             assert!((20..10_000).contains(&d), "{f}");
             assert!(f.get("data").is_none(), "{f}");
+            assert!(
+                !sink
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("Task cancelled")),
+                "cancelled must not be logged on completion"
+            );
+            assert!(o.active_task_ids().is_empty());
         }
 
         #[tokio::test]
@@ -654,7 +700,50 @@ mod tests {
                     .any(|s| s.contains("Task finished")),
                 "finished must not be logged on error"
             );
+            assert!(
+                !sink
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("Task cancelled")),
+                "cancelled must not be logged on error"
+            );
             assert!(o.active_task_ids().is_empty());
+        }
+
+        /// 外側の timeout で future が drop されたら cancelled を出して active_tasks を空にする（#71）
+        #[tokio::test]
+        async fn dropped_future_logs_task_cancelled_and_clears_active_tasks() {
+            let (o, sink) = orchestrator();
+            let r = tokio::time::timeout(
+                Duration::from_millis(50),
+                o.execute_task(task(
+                    "t5",
+                    "mock",
+                    json!({ "sleep_ms": 60_000 }),
+                    Some("c5"),
+                )),
+            )
+            .await;
+            assert!(r.is_err(), "must time out");
+            assert!(o.active_task_ids().is_empty());
+
+            let c = entry(&sink, "Task cancelled: t5");
+            assert_eq!(c["level"], "WARN");
+            assert_eq!(c["task_id"], "t5");
+            assert_eq!(c["correlation_id"], "c5");
+            assert_eq!(c["status"], "cancelled");
+            let d = c["duration"].as_u64().unwrap();
+            assert!((50..10_000).contains(&d), "{c}");
+            assert!(c.get("data").is_none(), "{c}");
+            assert!(
+                !sink
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("Task finished") || s.contains("Task failed")),
+                "finished / failed must not be logged on cancel"
+            );
         }
 
         #[tokio::test]

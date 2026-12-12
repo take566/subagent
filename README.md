@@ -298,13 +298,13 @@ Claude（既定 `claude-opus-5-5`、往復 25 回まで、1 タスクの token �
 - 作成・変更したファイルの記録（`Workspace::changes`）は、同じファイルを別名（8.3 形式の短い名前・大文字小文字違い）で書くと別々に載ります
 - ファイル操作どうしは 1 つずつ実行しますが、コマンドの実行とは直列化しません（コマンドの実行中に同じファイルを読み書きできます）
 
-`bash_tool` は shell を使いません（`cmd /c` / `sh -c` なし）。`command` は「program と引数」で、`"..."` / `'...'` で空白を含む引数を書けます。引用符の外の `|` `&` `;` `<` `>` `(` `)` `$` `` ` `` はエラーです。program は `SUBAGENT_CODEGEN_ALLOWED_COMMANDS` にある名前（path ではなく名前）だけで、PATH から探します。cwd は workspace（`cwd` 引数は root からの相対パス。`.` か空なら root）、stdin は null、出力は stdout / stderr それぞれ 3 万文字で切ります。
+`bash_tool` は shell を使いません（`cmd /c` / `sh -c` なし）。`command` は「program と引数」で、`"..."` / `'...'` で空白を含む引数を書けます。引用符の外の `|` `&` `;` `<` `>` `(` `)` `$` `` ` `` はエラーです。program は `SUBAGENT_CODEGEN_ALLOWED_COMMANDS` にある名前（path ではなく名前）だけで、PATH から探します。cwd は workspace（`cwd` 引数は root からの相対パス。`.` か空なら root）、stdin は null、出力は stdout / stderr それぞれ 3 万文字で切ります。timeout（`SUBAGENT_COMMAND_TIMEOUT_SECS`）では孫プロセスを含む tree ごと止めます（Unix は process group に SIGKILL、Windows は Job Object ごと終了）。group / job から抜け出したプロセス（`setsid` したものなど）は残りえます。
 
 子プロセスの環境変数は `PATH` / `HOME` / `USERPROFILE` / `TEMP` / `TMP` / `TMPDIR` / `SystemRoot` と、Windows の tool chain が使う `APPDATA` / `LOCALAPPDATA` / `ProgramData` / `SystemDrive` / `PATHEXT` / `ComSpec` だけです。`ANTHROPIC_API_KEY` / `SUBAGENT_ANTHROPIC_API_KEY` / `NOTION_TOKEN` などは渡しません。`PATH` からは、相対の entry と workspace の中を指す entry を除きます（workspace に置いた同名の program を拾わないように）。
 
 Windows では allowlist にも program にも `.exe` 以外の拡張子（`.bat` / `.cmd` など）は使えません（`cmd.exe` を通って実行されるため）。`npm` のような `.cmd` だけの program は実行できません。
 
-> **警告: allowlist は sandbox ではありません。** `cargo` は `build.rs` を、`npm` は package の script を実行するので、許可した program を通じて任意のコードが動き、workspace の外も読み書きできます。timeout で kill するのは直接の子プロセスだけで、孫プロセスは残ることがあります。`cargo` / `npm` / `python` などを許可するのは、コンテナや WSL など、壊れても困らない隔離された環境の中だけにしてください。ホストで動かす場合は `SUBAGENT_CODEGEN_ALLOWED_COMMANDS` を設定しないでください。
+> **警告: allowlist は sandbox ではありません。** `cargo` は `build.rs` を、`npm` は package の script を実行するので、許可した program を通じて任意のコードが動き、workspace の外も読み書きできます。`cargo` / `npm` / `python` などを許可するのは、コンテナや WSL など、壊れても困らない隔離された環境の中だけにしてください。ホストで動かす場合は `SUBAGENT_CODEGEN_ALLOWED_COMMANDS` を設定しないでください。
 
 ### Review エージェントの typed tool（`review`）
 
