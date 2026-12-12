@@ -186,10 +186,18 @@ impl AgentBase {
     }
 
     /// 進捗を報告。並列実行でも正しいタスクに紐づくよう task_id を明示的に受け取る。
+    ///
+    /// progress は 0〜1 に丸め、有限数でない値（NaN / ±Infinity）は 0 として扱う
+    /// （A2A は有限数を要求する。take566/subagent#51）。ログと report は同じ丸めた値を使う。
     pub fn report_progress(&self, task_id: &str, progress: f64, message: &str) {
+        let progress = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let report = ProgressReport {
             task_id: task_id.into(),
-            progress: progress.clamp(0.0, 1.0),
+            progress,
             message: message.into(),
             timestamp: now_iso(),
         };
@@ -579,6 +587,36 @@ mod tests {
         assert_eq!(es[0]["message"], "Progress: 50%");
         assert_eq!(es[1]["task_id"], "t2");
         assert!(es[1].get("correlation_id").is_none());
+    }
+
+    /// take566/subagent#51: report とログは同じ丸めた値を使い、有限数でない値は 0 にする
+    #[test]
+    fn progress_is_clamped_and_non_finite_becomes_zero() {
+        let cases = [
+            (-1.0, 0.0, "Progress: 0%"),
+            (-0.2, 0.0, "Progress: 0%"),
+            (0.0, 0.0, "Progress: 0%"),
+            (0.5, 0.5, "Progress: 50%"),
+            (1.0, 1.0, "Progress: 100%"),
+            (1.5, 1.0, "Progress: 100%"),
+            (f64::NAN, 0.0, "Progress: 0%"),
+            (f64::INFINITY, 0.0, "Progress: 0%"),
+            (f64::NEG_INFINITY, 0.0, "Progress: 0%"),
+        ];
+        for (input, want, want_log) in cases {
+            let (b, sink) = logging_base();
+            let mut rx = b.subscribe();
+            b.report_progress("t1", input, "m");
+            match rx.try_recv().unwrap() {
+                SubagentEvent::Progress { report, .. } => {
+                    assert!(report.progress.is_finite(), "input {input}");
+                    assert_eq!(report.progress, want, "input {input}");
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+            let es = entries(&sink);
+            assert_eq!(es[0]["message"], want_log, "input {input}");
+        }
     }
 
     #[test]
