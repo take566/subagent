@@ -114,6 +114,7 @@ struct DailyUsage {
 }
 
 impl DailyUsage {
+    #[cfg(test)]
     fn new(limit: u64) -> Self {
         Self::with_store(limit, None)
     }
