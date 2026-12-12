@@ -449,17 +449,20 @@ async fn timeout_kills_the_child() {
 /// 孫プロセスを作って pid を `grandchild.pid` に書き、自分は待ち続ける program
 #[cfg(windows)]
 fn spawner() -> (&'static str, Vec<String>, Duration) {
+    // cmdlet は env を絞った子では使えないことがあるため .NET API だけで書く
+    let script = concat!(
+        "$psi = [System.Diagnostics.ProcessStartInfo]::new(); ",
+        "$psi.FileName = 'ping.exe'; $psi.Arguments = '-n 60 127.0.0.1'; ",
+        "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; ",
+        "$p = [System.Diagnostics.Process]::Start($psi); ",
+        "[System.IO.File]::WriteAllText([System.IO.Path]::Combine([System.Environment]::CurrentDirectory, 'grandchild.pid'), [string]$p.Id); ",
+        "[System.Threading.Thread]::Sleep(60000)"
+    );
     (
         "powershell",
-        vec![
-            "-NoProfile".into(),
-            "-Command".into(),
-            "$p = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -NoNewWindow -PassThru; \
-             Set-Content -Path grandchild.pid -Value $p.Id -Encoding ascii; Start-Sleep 60"
-                .into(),
-        ],
+        vec!["-NoProfile".into(), "-Command".into(), script.into()],
         // powershell の起動は遅いので、pid を書き終えるまで待つ
-        Duration::from_secs(10),
+        Duration::from_secs(15),
     )
 }
 #[cfg(not(windows))]
