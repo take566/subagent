@@ -446,6 +446,80 @@ async fn timeout_kills_the_child() {
     assert!(!out.success);
 }
 
+/// 孫プロセスを作って pid を `grandchild.pid` に書き、自分は待ち続ける program
+#[cfg(windows)]
+fn spawner() -> (&'static str, Vec<String>, Duration) {
+    // cmdlet は env を絞った子では使えないことがあるため .NET API だけで書く
+    let script = concat!(
+        "$psi = [System.Diagnostics.ProcessStartInfo]::new(); ",
+        "$psi.FileName = 'ping.exe'; $psi.Arguments = '-n 60 127.0.0.1'; ",
+        "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; ",
+        "$p = [System.Diagnostics.Process]::Start($psi); ",
+        "[System.IO.File]::WriteAllText([System.IO.Path]::Combine([System.Environment]::CurrentDirectory, 'grandchild.pid'), [string]$p.Id); ",
+        "[System.Threading.Thread]::Sleep(60000)"
+    );
+    (
+        "powershell",
+        vec!["-NoProfile".into(), "-Command".into(), script.into()],
+        // powershell の起動は遅いので、pid を書き終えるまで待つ
+        Duration::from_secs(15),
+    )
+}
+#[cfg(not(windows))]
+fn spawner() -> (&'static str, Vec<String>, Duration) {
+    (
+        "sh",
+        vec![
+            "-c".into(),
+            "sleep 60 & echo $! > grandchild.pid; wait".into(),
+        ],
+        Duration::from_secs(1),
+    )
+}
+
+/// pid のプロセスが動いているか（Unix の zombie は止まったと数える）
+#[cfg(windows)]
+fn is_running(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+}
+#[cfg(not(windows))]
+fn is_running(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+#[tokio::test]
+async fn timeout_kills_the_grandchildren() {
+    let dir = tempfile::tempdir().unwrap();
+    let (prog, args, timeout) = spawner();
+    let p = CommandPolicy::allow(&[prog]).with_timeout(timeout);
+    let out = run_command(&p, dir.path(), prog, &args).await.unwrap();
+    assert!(out.timed_out, "{out:?}");
+    let pid: u32 = std::fs::read_to_string(dir.path().join("grandchild.pid"))
+        .unwrap_or_else(|e| panic!("grandchild.pid: {e} {out:?}"))
+        .trim()
+        .parse()
+        .unwrap();
+    // kill は非同期に効くので少し待つ
+    let start = Instant::now();
+    while is_running(pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "grandchild {pid} is still running after the timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[cfg(windows)]
 fn noisy() -> (&'static str, Vec<String>) {
     (

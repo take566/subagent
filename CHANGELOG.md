@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### sandbox
+- `run_command` の timeout で、直接の子だけでなく孫プロセス（`cargo` → `rustc`、`npm` → `node` など）も止める。Unix は子を新しい process group で起動して group に SIGKILL を送り、Windows は子を `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` の Job Object に入れて job ごと終了させる。timeout しなかった時に残ったプロセスは従来どおり止めない。README の既知の限界から該当の項目を消した
+
 ### 修正
 - 同じエージェントで複数タスクが並行して動くと、ツール呼び出しのログ（`Calling tool: ...` / `Tool ... completed` / `Tool ... failed`）に別タスクの `task_id` / `correlation_id` が載ることがあった。`run_task` の中ではタスクごとの task-local から取るようにした。`run_task` の外（`invoke_tool` など）では従来どおり `current_task` の値を使う（#69）
 

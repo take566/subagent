@@ -11,8 +11,11 @@
 //!
 //! **これは sandbox ではない**。allowlist にある program（`cargo` / `npm` など）は build script や
 //! package script を通じて任意のコードを実行できる。そうした program を許すのは、
-//! コンテナ / WSL など捨ててよい環境の中だけにすること。timeout で kill するのは直接の子だけで、
-//! 孫プロセスは残ることがある。
+//! コンテナ / WSL など捨ててよい環境の中だけにすること。
+//!
+//! timeout では子プロセスの tree ごと止める。Unix は子を新しい process group で起動して group に
+//! SIGKILL を送り、Windows は子を `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` の Job Object に入れて job ごと
+//! 終了させる。group / job から抜け出したプロセス（`setsid` したもの、breakaway したもの）は残りうる。
 
 use crate::error::{Error, Result};
 use std::path::Path;
@@ -327,6 +330,67 @@ fn finish(c: &Mutex<Capture>, limit: usize) -> (String, bool) {
     (s, truncated)
 }
 
+/// 子プロセスの tree をまとめる Job Object（Windows）
+#[cfg(windows)]
+mod job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 付きの job。drop（handle を閉じる）で中のプロセスも終わる
+    pub(super) struct Job(HANDLE);
+
+    // HANDLE は kernel object の handle で、どの thread から使ってもよい
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        /// job を作り、`process` を入れる。失敗したら None（直接の子だけを kill する従来の動き）
+        pub(super) fn assign(process: HANDLE) -> Option<Job> {
+            let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if h.is_null() {
+                return None;
+            }
+            let job = Job(h);
+            (job.set_limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+                && unsafe { AssignProcessToJobObject(job.0, process) } != 0)
+                .then_some(job)
+        }
+
+        fn set_limit(&self, flags: u32) -> bool {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = flags;
+            unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) != 0
+            }
+        }
+
+        /// job の中のプロセスを全部終わらせる
+        pub(super) fn terminate(&self) {
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+
+        /// 正常終了時: KILL_ON_JOB_CLOSE を外してから閉じる（残ったプロセスは従来どおり止めない）
+        pub(super) fn release(self) {
+            self.set_limit(0);
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 /// `program args...` を `cwd` で実行する。
 ///
 /// `cwd` は呼び出し側が workspace 内と確かめたディレクトリ（[`crate::sandbox::Sandbox::run`] を使う）
@@ -346,9 +410,15 @@ pub async fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // timeout で孫ごと止めるため、子を自分の process group の leader にする
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::Other(format!("failed to start {program:?}: {e}")))?;
+    // spawn の直後に job に入れる（入れる前に子が作ったプロセスは job の外に残りうる）
+    #[cfg(windows)]
+    let job = child.raw_handle().and_then(job::Job::assign);
 
     let cap = policy.output_limit.saturating_mul(4).max(1);
     let out = Arc::new(Mutex::new(Capture::default()));
@@ -367,11 +437,24 @@ pub async fn run_command(
     let status = match tokio::time::timeout(policy.timeout, child.wait()).await {
         Ok(r) => Some(r.map_err(|e| Error::Other(format!("waiting for {program:?}: {e}")))?),
         Err(_) => {
+            // 子はまだ wait で回収していないので、pid（= pgid）は他のプロセスに使い回されていない
+            #[cfg(unix)]
+            if let Some(pgid) = child.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            }
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.terminate();
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
             None
         }
     };
+    #[cfg(windows)]
+    if let (Some(job), Some(_)) = (job, status) {
+        job.release();
+    }
     // 孫プロセスが pipe を握っていても、少し待ったら読み終わりにする
     for r in readers.into_iter().flatten() {
         let abort = r.abort_handle();
