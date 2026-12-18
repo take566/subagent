@@ -772,8 +772,10 @@ mod tests {
             )
             .await
             .unwrap();
-            // a と b が実際に重なって走っている（b が先に終わる）
-            let order: Vec<String> = sink
+            // a と b が実際に重なって走っている（どちらも始まってから終わる）。
+            // join_all は全 future を順に 1 回 poll するので started は a, b の順に決まるが、
+            // 終わる順は sleep の時間差しだいで負荷が高いと入れ替わるので見ない（#81）
+            let mut order: Vec<String> = sink
                 .lock()
                 .unwrap()
                 .iter()
@@ -781,13 +783,15 @@ mod tests {
                 .filter_map(|e| e["message"].as_str().map(str::to_string))
                 .filter(|m| m.starts_with("Executing task") || m.starts_with("Task finished"))
                 .collect();
+            assert_eq!(order.len(), 4, "{order:?}");
+            order[2..].sort();
             assert_eq!(
                 order,
                 [
                     "Executing task: a",
                     "Executing task: b",
-                    "Task finished: b",
                     "Task finished: a",
+                    "Task finished: b",
                 ]
             );
             for m in ["Executing task: a", "Task finished: a"] {
