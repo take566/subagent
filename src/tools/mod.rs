@@ -491,6 +491,135 @@ mod tests {
         Arc::new(Sandbox::from_lookup(|_| None))
     }
 
+    /// `required_str` の Err からメッセージを取り出す
+    fn invalid_parameter_message(r: Result<&str>) -> String {
+        match r {
+            Err(Error::InvalidParameter(m)) => m,
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn required_str_returns_string_value() {
+        let p = map(json!({"path": "a.txt"}));
+        assert_eq!(required_str(&p, "path").unwrap(), "a.txt");
+    }
+
+    #[test]
+    fn required_str_missing_key_is_invalid_parameter() {
+        let p = map(json!({}));
+        assert_eq!(
+            invalid_parameter_message(required_str(&p, "path")),
+            "`path` (string) is required"
+        );
+    }
+
+    #[test]
+    fn required_str_non_string_is_invalid_parameter() {
+        // 数値と null は key が無い時と同じエラー
+        for v in [json!(1), Value::Null] {
+            let p = map(json!({ "path": v }));
+            assert_eq!(
+                invalid_parameter_message(required_str(&p, "path")),
+                "`path` (string) is required"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_str_returns_some_for_string() {
+        let p = map(json!({"cwd": "sub"}));
+        assert_eq!(optional_str(&p, "cwd"), Some("sub"));
+    }
+
+    #[test]
+    fn optional_str_missing_key_is_none() {
+        let p = map(json!({}));
+        assert_eq!(optional_str(&p, "cwd"), None);
+    }
+
+    #[test]
+    fn optional_str_non_string_is_none() {
+        for v in [json!(1), Value::Null, json!(true)] {
+            let p = map(json!({ "cwd": v }));
+            assert_eq!(optional_str(&p, "cwd"), None);
+        }
+    }
+
+    #[test]
+    fn command_json_success() {
+        let out = CommandOutput {
+            success: true,
+            stdout: "o".into(),
+            stderr: "e".into(),
+            ..Default::default()
+        };
+        let m = command_json("cargo test", &out);
+        let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["stderr", "stdout", "success"]);
+        assert!(!m.contains_key("error"));
+        assert!(!m.contains_key("timed_out"));
+        assert!(!m.contains_key("truncated"));
+        assert_eq!(m["success"], true);
+        assert_eq!(m["stdout"], "o");
+        assert_eq!(m["stderr"], "e");
+    }
+
+    #[test]
+    fn command_json_failure_appends_stderr_to_error() {
+        let out = CommandOutput {
+            success: false,
+            stdout: "o".into(),
+            stderr: "e".into(),
+            ..Default::default()
+        };
+        let m = command_json("cargo test", &out);
+        assert_eq!(m["success"], false);
+        assert_eq!(m["error"], "Command failed: cargo test\ne");
+        assert_eq!(m["stdout"], "o");
+        assert_eq!(m["stderr"], "e");
+        assert!(!m.contains_key("timed_out"));
+        assert!(!m.contains_key("truncated"));
+    }
+
+    #[test]
+    fn command_json_timeout() {
+        let out = CommandOutput {
+            success: false,
+            timed_out: true,
+            stdout: "o".into(),
+            stderr: "e".into(),
+            ..Default::default()
+        };
+        let m = command_json("cargo test", &out);
+        assert_eq!(m["success"], false);
+        // timeout の時は stderr を error に付けない
+        assert_eq!(m["error"], "Command timed out: cargo test");
+        assert_eq!(m["timed_out"], true);
+        assert_eq!(m["stdout"], "o");
+        assert_eq!(m["stderr"], "e");
+        assert!(!m.contains_key("truncated"));
+    }
+
+    #[test]
+    fn command_json_truncated() {
+        let out = CommandOutput {
+            success: true,
+            truncated: true,
+            stdout: "o".into(),
+            stderr: "e".into(),
+            ..Default::default()
+        };
+        let m = command_json("cargo test", &out);
+        assert_eq!(m["success"], true);
+        assert_eq!(m["truncated"], true);
+        assert_eq!(m["stdout"], "o");
+        assert_eq!(m["stderr"], "e");
+        assert!(!m.contains_key("error"));
+        assert!(!m.contains_key("timed_out"));
+    }
+
     #[tokio::test]
     async fn file_create_and_str_replace_and_view() {
         let dir = tempfile::tempdir().unwrap();
