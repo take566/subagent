@@ -105,8 +105,15 @@ impl AgentBase {
     }
 
     /// イベントの転送先を追加（Orchestrator が使う）
+    ///
+    /// 同じ channel の sender は 1 度しか登録しない（[`broadcast::Sender::same_channel`] で比べる）。
+    /// 同じ Subagent を同じ Orchestrator に登録し直してもイベントは重複して転送されない
+    /// （take566/subagent#108）。別の channel なら従来どおりそれぞれに転送する。
     pub fn add_listener(&self, sender: broadcast::Sender<SubagentEvent>) {
-        lock(&self.listeners).push(sender);
+        let mut listeners = lock(&self.listeners);
+        if !listeners.iter().any(|l| l.same_channel(&sender)) {
+            listeners.push(sender);
+        }
     }
 
     fn emit(&self, event: SubagentEvent) {
