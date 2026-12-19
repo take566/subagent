@@ -243,6 +243,73 @@ async fn progress_events_are_forwarded() {
     assert_eq!(statuses, vec![AgentStatus::Running, AgentStatus::Completed]);
 }
 
+/// 1 タスク実行後に `rx` に届いたイベント数
+async fn count_events_after_one_task(
+    o: &Orchestrator,
+    rx: &mut tokio::sync::broadcast::Receiver<SubagentEvent>,
+) -> usize {
+    o.execute(Task::new("e1", "document", json!({ "content": "x" })), None)
+        .await
+        .unwrap();
+    let mut n = 0;
+    while rx.try_recv().is_ok() {
+        n += 1;
+    }
+    n
+}
+
+#[tokio::test]
+async fn reregistering_same_subagent_does_not_duplicate_events() {
+    // take566/subagent#108: 同じ Arc を 2 回登録しても listener は 1 つ
+    let dir = tempfile::tempdir().unwrap();
+    let agent = || -> Arc<dyn Subagent> {
+        Arc::new(DocumentAgent::with_options(
+            DocumentAgent::default_config(),
+            Some(dir.path().to_path_buf()),
+        ))
+    };
+
+    let mut once = Orchestrator::new();
+    once.register_subagent(agent());
+    let mut rx_once = once.subscribe();
+    let expected = count_events_after_one_task(&once, &mut rx_once).await;
+    assert_eq!(expected, 6, "progress 4 回 + status_changed 2 回");
+
+    let mut twice = Orchestrator::new();
+    let a = agent();
+    twice.register_subagent(a.clone());
+    twice.register_subagent(a);
+    let mut rx_twice = twice.subscribe();
+    assert_eq!(
+        count_events_after_one_task(&twice, &mut rx_twice).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn subagent_registered_in_two_orchestrators_forwards_to_both() {
+    // 別 channel の Orchestrator にはそれぞれ転送される
+    let dir = tempfile::tempdir().unwrap();
+    let a: Arc<dyn Subagent> = Arc::new(DocumentAgent::with_options(
+        DocumentAgent::default_config(),
+        Some(dir.path().to_path_buf()),
+    ));
+    let mut o1 = Orchestrator::new();
+    let mut o2 = Orchestrator::new();
+    o1.register_subagent(a.clone());
+    o2.register_subagent(a);
+    let mut rx1 = o1.subscribe();
+    let mut rx2 = o2.subscribe();
+    let n1 = count_events_after_one_task(&o1, &mut rx1).await;
+    assert_eq!(n1, 6);
+    // o1 経由の実行でも o2 の購読者に同じ数だけ届く
+    let mut n2 = 0;
+    while rx2.try_recv().is_ok() {
+        n2 += 1;
+    }
+    assert_eq!(n2, 6);
+}
+
 #[tokio::test]
 async fn failed_task_is_recorded_in_history() {
     let agent = DocumentAgent::new();
