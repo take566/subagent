@@ -397,6 +397,83 @@ fn allowlist_parsing() {
     assert_eq!(p.timeout(), Duration::from_secs(5));
 }
 
+/// 不正値（0・負数・非数・空・桁あふれ）は既定値に戻し、前後の空白は無視する。2 つの env は独立に読む
+#[test]
+fn workspace_limits_from_lookup_boundaries() {
+    use subagent::sandbox::workspace::{DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES};
+    use subagent::sandbox::{MAX_FILE_BYTES_ENV, MAX_FILES_ENV};
+
+    let limits = |bytes: Option<&str>, files: Option<&str>| {
+        WorkspaceLimits::from_lookup(|k| match k {
+            MAX_FILE_BYTES_ENV => bytes.map(str::to_string),
+            MAX_FILES_ENV => files.map(str::to_string),
+            _ => None,
+        })
+    };
+
+    // 未設定
+    assert_eq!(limits(None, None), WorkspaceLimits::default());
+    assert_eq!(
+        limits(None, None),
+        WorkspaceLimits {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_files: DEFAULT_MAX_FILES,
+        }
+    );
+
+    let too_big = format!("{}0", u64::MAX); // u64 / usize のどちらにも収まらない
+    let invalid = ["0", "-1", "abc", "", "   ", "1.5", "1e3", too_big.as_str()];
+    for bad in invalid {
+        // 両方不正
+        assert_eq!(
+            limits(Some(bad), Some(bad)),
+            WorkspaceLimits::default(),
+            "{bad:?}"
+        );
+        // 片方だけ不正なら、もう片方の有効な値はそのまま使う
+        assert_eq!(
+            limits(Some(bad), Some("7")),
+            WorkspaceLimits {
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                max_files: 7,
+            },
+            "bytes={bad:?}"
+        );
+        assert_eq!(
+            limits(Some("4096"), Some(bad)),
+            WorkspaceLimits {
+                max_file_bytes: 4096,
+                max_files: DEFAULT_MAX_FILES,
+            },
+            "files={bad:?}"
+        );
+    }
+
+    // 前後に空白のある正の整数はその値
+    assert_eq!(
+        limits(Some(" 10 "), Some(" 10 ")),
+        WorkspaceLimits {
+            max_file_bytes: 10,
+            max_files: 10,
+        }
+    );
+    assert_eq!(
+        limits(Some("\t1\n"), Some("1")),
+        WorkspaceLimits {
+            max_file_bytes: 1,
+            max_files: 1,
+        }
+    );
+    // 型の上限ちょうどは桁あふれではないので採用する
+    assert_eq!(
+        limits(Some(&u64::MAX.to_string()), Some(&usize::MAX.to_string())),
+        WorkspaceLimits {
+            max_file_bytes: u64::MAX,
+            max_files: usize::MAX,
+        }
+    );
+}
+
 #[tokio::test]
 async fn command_disabled_by_default() {
     let dir = tempfile::tempdir().unwrap();
