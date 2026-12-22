@@ -116,6 +116,15 @@ impl AgentBase {
         }
     }
 
+    /// イベントの転送先を外す（Orchestrator が使う）
+    ///
+    /// `sender` と同じ channel の listener を全て外す（[`broadcast::Sender::same_channel`] で比べる）。
+    /// 同じ id の別インスタンスで置き換えられた古い Subagent のイベントが
+    /// 転送され続けないようにする（take566/subagent#114）。
+    pub fn remove_listener(&self, sender: &broadcast::Sender<SubagentEvent>) {
+        lock(&self.listeners).retain(|l| !l.same_channel(sender));
+    }
+
     fn emit(&self, event: SubagentEvent) {
         for l in lock(&self.listeners).iter() {
             let _ = l.send(event.clone());

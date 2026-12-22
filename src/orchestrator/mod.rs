@@ -64,9 +64,16 @@ impl Orchestrator {
             Some(&json!({ "id": config.id })),
         );
         subagent.base().add_listener(self.events.clone());
-        // 同じ id の再登録は位置を保ったまま置き換える（Map.set と同じ）
+        // 同じ id の再登録は位置を保ったまま置き換える（Map.set と同じ）。
+        // 別インスタンスで置き換える時は古い方の転送を外す（take566/subagent#114）。
+        // 同じインスタンスなら上で足した listener を残す（take566/subagent#108）。
         match self.subagents.iter_mut().find(|(id, _)| *id == config.id) {
-            Some(slot) => slot.1 = subagent,
+            Some(slot) => {
+                if !std::ptr::addr_eq(Arc::as_ptr(&slot.1), Arc::as_ptr(&subagent)) {
+                    slot.1.base().remove_listener(&self.events);
+                }
+                slot.1 = subagent;
+            }
             None => self.subagents.push((config.id.clone(), subagent)),
         }
     }
