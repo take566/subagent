@@ -287,6 +287,39 @@ async fn reregistering_same_subagent_does_not_duplicate_events() {
 }
 
 #[tokio::test]
+async fn reregistering_different_instance_with_same_id_stops_forwarding_old_events() {
+    // take566/subagent#114: 同じ id の別インスタンスで置き換えたら古い方のイベントは転送しない
+    let dir = tempfile::tempdir().unwrap();
+    let agent = || -> Arc<dyn Subagent> {
+        Arc::new(DocumentAgent::with_options(
+            DocumentAgent::default_config(),
+            Some(dir.path().to_path_buf()),
+        ))
+    };
+    let task = || Task::new("e1", "document", json!({ "content": "x" }));
+
+    let mut o = Orchestrator::new();
+    let old = agent();
+    let new = agent();
+    o.register_subagent(old.clone());
+    o.register_subagent(new.clone());
+    let mut rx = o.subscribe();
+
+    old.execute(task()).await.unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    new.execute(task()).await.unwrap();
+    let mut n = 0;
+    while rx.try_recv().is_ok() {
+        n += 1;
+    }
+    assert_eq!(n, 6, "progress 4 回 + status_changed 2 回");
+}
+
+#[tokio::test]
 async fn subagent_registered_in_two_orchestrators_forwards_to_both() {
     // 別 channel の Orchestrator にはそれぞれ転送される
     let dir = tempfile::tempdir().unwrap();
