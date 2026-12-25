@@ -15,6 +15,7 @@ use crate::types::{
     A2AMessage, ExecutionPattern, MessageType, OrchestrationPlan, Task, TaskMetadata, TaskResult,
     TaskResultPayload, TaskStatus,
 };
+use crate::utils::lock;
 use crate::utils::logger::{LogContext, LogFields, Logger};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -92,12 +93,7 @@ impl Orchestrator {
 
     /// 実行中のタスク ID
     pub fn active_task_ids(&self) -> Vec<String> {
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect()
+        lock(&self.active_tasks).keys().cloned().collect()
     }
 
     /// タスクを実行
@@ -247,10 +243,7 @@ impl Orchestrator {
             Some(&json!({ "action": task.action })),
             &LogFields::status("started"),
         );
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), task.clone());
+        lock(&self.active_tasks).insert(id.clone(), task.clone());
         let mut guard = ActiveTaskGuard {
             active_tasks: &self.active_tasks,
             id: id.clone(),
@@ -399,10 +392,7 @@ struct ActiveTaskGuard<'a> {
 
 impl Drop for ActiveTaskGuard<'_> {
     fn drop(&mut self) {
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        lock(self.active_tasks).remove(&self.id);
         if self.armed {
             let duration = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.log.warn_with(
