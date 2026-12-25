@@ -12,12 +12,13 @@ use crate::types::{
     SubagentState, Task, TaskMetrics, TaskResult, TaskStatus, now_iso,
 };
 use crate::utils::error_handler::ErrorHandler;
+use crate::utils::lock;
 use crate::utils::logger::{LogContext, LogFields, Logger};
 use async_trait::async_trait;
 use rmcp::model::Tool as McpTool;
 use serde_json::{Value, json};
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::broadcast;
 
@@ -52,11 +53,6 @@ pub struct AgentBase {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    // パニックで poison されても状態は読み書きできるようにする
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl AgentBase {
